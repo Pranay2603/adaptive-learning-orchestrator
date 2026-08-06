@@ -51,13 +51,97 @@ LESSON = (
 )
 
 
+#: The offline demo needs a curriculum too, now that there is no hardcoded one.
+#: A real six-concept DAG, so the Architect node, the validator and the Planner
+#: all do their actual work -- only the model call is replaced.
+CURRICULUM = {
+    "topic": "Python functions",
+    "rationale": "Calling before scope, scope before closures.",
+    "concepts": [
+        {
+            "slug": "function-basics",
+            "title": "Defining and Calling Functions",
+            "summary": "How def binds arguments to parameters and returns a value.",
+            "objectives": [
+                "Define a function with positional and keyword parameters",
+                "Predict the value a call expression evaluates to",
+            ],
+            "difficulty": 1,
+            "prerequisite_slugs": [],
+            "source_citations": [
+                {"url": "https://docs.python.org/3/tutorial/index.html", "title": "Tutorial"}
+            ],
+        },
+        {
+            "slug": "default-arguments",
+            "title": "Default Argument Evaluation",
+            "summary": "When a default value is evaluated, and why mutable defaults surprise.",
+            "objectives": ["Explain when a default argument is evaluated"],
+            "difficulty": 2,
+            "prerequisite_slugs": ["function-basics"],
+            "source_citations": [],
+        },
+        {
+            "slug": "variable-scope",
+            "title": "Variable Scope and the LEGB Rule",
+            "summary": "How Python resolves a name through Local, Enclosing, Global, Builtin.",
+            "objectives": ["Resolve a name using the LEGB rule"],
+            "difficulty": 2,
+            "prerequisite_slugs": ["function-basics"],
+            "source_citations": [],
+        },
+        {
+            "slug": "closures",
+            "title": "Closures and Captured Variables",
+            "summary": "How a nested function keeps access to its enclosing scope.",
+            "objectives": ["Explain what a closure captures, and when"],
+            "difficulty": 3,
+            "prerequisite_slugs": ["variable-scope"],
+            "source_citations": [],
+        },
+        {
+            "slug": "decorators",
+            "title": "Decorators",
+            "summary": "How a decorator wraps a function using a closure.",
+            "objectives": ["Write a decorator that preserves the signature"],
+            "difficulty": 4,
+            "prerequisite_slugs": ["closures"],
+            "source_citations": [],
+        },
+        {
+            "slug": "generators",
+            "title": "Generators and Lazy Evaluation",
+            "summary": "How yield suspends a function and resumes it later.",
+            "objectives": ["Explain what yield does to a call"],
+            "difficulty": 3,
+            "prerequisite_slugs": ["function-basics"],
+            "source_citations": [],
+        },
+    ],
+}
+
+
 def _install_stub() -> None:
+    from app.llm.providers import StubRequest
     from app.llm.router import LlmRouter, set_router
 
     router = LlmRouter()
 
-    def respond(request):
+    def respond(request: StubRequest) -> str:
         prompt = request.prompt
+        if "curriculum architect" in prompt:
+            return json.dumps(CURRICULUM)
+        if "diagnostic questions" in prompt:
+            return json.dumps(
+                {
+                    "question": "What does calling a function do to its parameter names?",
+                    "reference_answer": "Binds the arguments to them for the duration of the call.",
+                }
+            )
+        if "already knows a concept" in prompt:
+            return json.dumps(
+                {"score": 0.0, "confidence": 0.9, "rationale": "No prior exposure demonstrated."}
+            )
         if "assessment questions" in prompt:
             return json.dumps(
                 {

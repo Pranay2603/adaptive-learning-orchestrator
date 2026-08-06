@@ -21,6 +21,12 @@ dependencies = [
     # --- orchestration ---
     "langgraph>=0.2.60",
     "langgraph-checkpoint-postgres>=2.0.9",
+    # --- MCP ---
+    # The client half of the self-authored curriculum-content server. v2's
+    # `Client` speaks streamable HTTP to a URL and also offers an in-memory
+    # transport, which is what lets the backend's MCP tests run against a real
+    # MCP server with no socket. See ADR-028 for why not langchain-mcp-adapters.
+    "mcp>=2.0,<3",
     # --- llm ---
     # Groq and OpenRouter are both OpenAI-compatible, so one SDK serves both
     # via base_url switching. No LangChain chat models in the hot path: the
@@ -123,6 +129,12 @@ ignore_missing_imports = true
 # ---------------------------------------------------------------------------
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# pytest's prepend import mode puts the *test file's* base directory on
+# sys.path -- backend/tests -- never the project root, so `import app` fails in
+# a clean checkout. `package = false` above means uv does not install the
+# project either. This is the supported way to say "the project root is
+# importable" without adding a build step.
+pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-q --strict-markers"
