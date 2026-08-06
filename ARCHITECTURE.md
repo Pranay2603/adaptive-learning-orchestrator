@@ -35,8 +35,13 @@ Langfuse traces every graph run out-of-band.
 
 ## 2. Agents
 
-Five LLM agents and one deterministic reducer. Each agent has a Pydantic input and output
-contract; none returns free-form text into state.
+Each agent has a Pydantic input and output contract; none returns free-form text into state.
+
+> **The count is deliberately not stated here.** As built the Planner is fully deterministic
+> (ADR-027) and the Diagnostician is a hybrid — deterministic selection around two model calls
+> (ADR-031). "Five LLM agents and one deterministic reducer" was the M0 design and is no longer
+> accurate. Settle it at Stage 3, when the Planner merges three queues, and correct this
+> section and `RESUME_CLAIMS.md` together.
 
 ### 2.1 Curriculum Architect
 
@@ -72,12 +77,25 @@ the structure everything else depends on. The validator is the safety net; treat
 
 **Runs.** On enrollment, and on explicit learner request.
 
-**Behaviour.** Adaptive probing rather than a fixed quiz: start at mid-difficulty entry
-concepts, move up on success and down on failure, stop on a confidence threshold or a
-question budget. Concepts never probed are inferred from DAG position — mastery of a concept
-implies partial credit for its prerequisites.
+**Behaviour.** Adaptive probing rather than a fixed quiz, implemented as a three-node cycle
+`diagnose → await_probe → score_probe → diagnose` (ADR-031) so that each probe suspends on a
+real interrupt without re-generating itself on resume.
 
-**Output.** `mastery[concept_id] -> float 0..1`, plus any misconceptions already visible.
+Selection starts near the middle of the topological order — probing an entry or a leaf first
+tells you the least — then moves *forward* through the graph on a correct answer and *back* on
+a wrong one. It stops when every concept has an estimate or the probe budget is spent.
+
+Selection and propagation are deterministic Python; only the probe question and its grade come
+from a model.
+
+**Inference is what makes it cheap.** Mastery of a concept grants decaying partial credit to
+its transitive prerequisites. Failure propagates *forward only* — failing closures says nothing
+about whether the learner can define a function, and propagating it backwards would erase
+knowledge they have. Inference never overwrites a direct measurement and never lowers an
+existing estimate. Measured: **3 probes cover a 6-concept graph.**
+
+**Output.** `mastery[concept_slug] -> float 0..1` covering every concept, written through to
+the `mastery` table (ADR-012) rather than left in the checkpoint.
 
 ### 2.3 Planner
 
@@ -135,9 +153,12 @@ A small LLM call is used **only** to write the human-readable end-of-session sum
 ```
 START
   │
-  └─► route_entry ─┬─► architect ──► diagnose ──► plan     (topic not yet cached)
-                   ├─► diagnose ──► plan                    (cached graph, new learner)
-                   └─► plan                                 (returning learner)
+  └─► entry ─┬─► architect ──► diagnose ──► plan     (topic not yet cached)
+             ├─► diagnose ──► plan                    (cached graph, new learner)
+             └─► plan                                 (returning learner)
+
+  diagnose ─┬─► ⟨interrupt: await probe⟩ ─► score_probe ─► diagnose   (probing)
+            └─► plan                                                  (baseline done)
 
   plan ─► teach ─► ⟨interrupt: await learner⟩ ─► assess ─► track ─► route_next
                                                                         │
@@ -146,17 +167,29 @@ START
    ├─► plan    concept complete — advance
    └─► END     turn budget exhausted, or due queue cleared
 
-  any node ──(exception)──► recover ─┬─► retry    (bounded)
-                                     ├─► degrade  (skip, mark state)
-                                     └─► halt     (surface to learner, checkpoint)
+  any node ──(exception)──► degrade in place: record a NodeError, emit a
+                            `degraded` event, and continue or end cleanly
 ```
+
+`entry` is a node rather than a bare conditional edge because the three-way branch depends on
+database state — whether the curriculum has concepts, and whether this learner has any mastery
+rows. Doing the reading in a node keeps every routing function a pure function of state, which
+is what makes the branches testable without Postgres.
+
+There is no `recover` node. Every node already degrades in place rather than raising (ADR-011),
+so a central recovery node would have nothing to catch.
 
 ### The interrupt is the point
 
-`teach` ends with a LangGraph `interrupt()`. The graph suspends, the checkpoint is written to
-Postgres, and the WebSocket can disconnect. When the learner returns — minutes or days later —
-the thread resumes at exactly that node with full context. This is the mechanism behind the
+`await_learner` calls LangGraph's `interrupt()`. The graph suspends, the checkpoint is written
+to Postgres, and the WebSocket can disconnect. When the learner returns — minutes or days later
+— the thread resumes at exactly that node with full context. This is the mechanism behind the
 "stateful, not stateless" claim and is the single most important thing to demo.
+
+Both interrupts live in their own side-effect-free nodes (`await_learner`, `await_probe`).
+LangGraph replays a node from its first line on resume, so an `interrupt()` at the end of a
+node that also generates content would pay for that content again on every reconnect —
+ADR-026, and ADR-031 applying the same rule to the diagnostic loop.
 
 ### Guardrails
 
@@ -242,10 +275,17 @@ build without instantiating a graph, and couples the data model to LangGraph int
 ### Why pgvector, specifically
 
 Two real uses, neither decorative:
-1. **Tutor retrieval** — semantic search over `concept_sources` chunks.
+1. **Tutor retrieval** — similarity search over `concept_sources` chunks. *Built in M2.*
 2. **Misconception dedup** — embed each new misconception and match against canonical entries
    above a similarity threshold, so the ledger stays interpretable instead of accumulating
-   thousands of near-identical rows.
+   thousands of near-identical rows. *M3.*
+
+**Where the vectors come from** is its own provider seam (ADR-029), because neither model
+provider in ADR-008 serves embeddings. The default is a deterministic offline *lexical*
+hashing embedder, and `EMBEDDING_PROVIDER=openai` swaps in any OpenAI-compatible endpoint. Use
+(1) tolerates a lexical embedding because chunks are already filtered to one concept before
+the vector search runs. Use (2) does not — collapsing differently-worded versions of the same
+misconception is the entire feature.
 
 ---
 
@@ -262,16 +302,30 @@ runs as its own process.
 | `search_docs(topic, query)` | Web search scoped to the domain allowlist |
 | `fetch_page(url)` | Retrieve and clean a page to text; allowlist-enforced |
 
-**Consumed by** the backend via `langchain-mcp-adapters`, with the client session created in
-FastAPI's `lifespan` and shared across requests — not per-request, which would be a connection
-storm.
+**Consumed by** the backend via the official `mcp` SDK (ADR-028 amends ADR-014 here), with the
+session created in FastAPI's `lifespan` and shared across requests — not per-request, which
+would be a connection storm.
+
+The session is owned by a **dedicated task**, not by the lifespan's own exit stack.
+`mcp.Client` holds anyio cancel scopes, and anyio requires the entering task to exit them, so
+one task connects, publishes the handle, waits, and disconnects. It reconnects with backoff,
+and startup neither blocks on it nor fails because of it — an unreachable server is the
+degraded path, not an outage.
 
 **Why HTTP, not stdio:** stdio ties the server's lifecycle to a single backend process and does
 not survive horizontal scaling. HTTP keeps the server independently runnable — which also means
 it can be attached to any other MCP client (Claude Desktop, Claude Code) for demonstration.
 
 **Security:** `fetch_page` enforces `MCP_ALLOWED_DOMAINS`. Unrestricted fetching of
-model-supplied URLs is an SSRF vector; the allowlist is not optional.
+model-supplied URLs is an SSRF vector; the allowlist is not optional. As built there are five
+layered checks — scheme, label-wise domain match, DNS resolution rejecting non-public
+addresses, manual redirect following re-validated at every hop, and a content-type plus byte
+cap on the response. See `mcp-server/src/fetch.py`, which also records the one gap that
+remains (DNS rebinding) rather than implying there is none.
+
+**Failure is a result, not an exception.** Every tool returns `ok: false` with an `error_code`
+instead of raising, because the caller is an agent that must carry on when one source is
+unavailable. A refused fetch costs that source, not the curriculum.
 
 ---
 
@@ -281,10 +335,13 @@ Multi-agent systems fail quietly. Each of these is designed for, not discovered.
 
 | Failure | Detection | Response |
 |---|---|---|
-| Malformed structured output | Pydantic validation | One repair retry with the validation error inlined → fallback model → `recover` |
-| Invalid DAG | Code validator (§2.1) | Targeted repair prompt → 2 retries → flat ordering, `status='degraded'` |
+| Malformed structured output | Pydantic validation | Repair retries with the validation error inlined → fallback model → `StructuredOutputError` |
+| Invalid DAG | Code validator (§2.1) | Targeted repair prompt naming the violation → `LLM_MAX_REPAIR_RETRIES` → flat ordering, `status='degraded'` |
+| Architect produces nothing parseable | `StructuredOutputError` | No graph to salvage: degrade the node, end the session with the reason surfaced, thread stays resumable |
 | MCP unreachable / timeout | Client exception | Generate ungrounded, mark `curriculum_status='degraded'`, surface a banner to the learner |
-| Fetch blocked by allowlist | Client-side check | Skip source, continue with remainder; fail only if zero sources retrieved |
+| Fetch blocked by allowlist | Server-side check, returned as a result | Skip source, continue with remainder; degrade to ungrounded only if zero sources retrieved |
+| Embedding provider down | `EmbeddingError` | Store the chunk without a vector — it stays a citation, is skipped by search, and the Tutor falls back to the concept summary |
+| Diagnostic probe fails | Node exception | End the diagnostic early, teach from a zeroed baseline; never blocks teaching |
 | Free-tier 429 / rotation | HTTP status | Backoff → fallback model → degrade node → surface |
 | Agent ping-pong | `remediation_count` per concept | Escalate: mark concept blocked, advance, flag for review |
 | Runaway graph | `recursion_limit`, `turn_count` | Hard stop, checkpoint, return partial session |

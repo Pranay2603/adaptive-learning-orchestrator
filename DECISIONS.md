@@ -135,6 +135,20 @@ routing so promoting **only** the Architect is a one-variable change.
 **Revisit trigger.** If DAG validation failure rate exceeds ~20% at M2, promote
 `LLM_ROUTE_ARCHITECT` to a stronger model and record the change here.
 
+**M2 status: the harness is built and verified; the number is not yet taken.** The gate is
+`backend/scripts/measure_dag_quality.py` — 10 varied topics through the real Architect, real
+validator and real repair loop, reporting first-pass failure rate, unrecovered rate and a
+violation histogram, with nothing written to the database. It needs a provider key, and there
+was none in `.env` during the M2 session. **Run it and record the result here before starting
+M3** — every mitigation ADR-008 promised is now in place and untested against a real weak model,
+which is the least comfortable place to leave the project's top risk:
+
+```bash
+cd mcp-server && uv run python -m src.server            # terminal 1
+cd backend && uv run python -m scripts.measure_dag_quality \
+    --json ../docs/m2-dag-gate.json                     # terminal 2
+```
+
 ---
 
 ## ADR-009 — Structured output everywhere, validated in code
@@ -443,6 +457,140 @@ deterministic component. This does not affect M1, but it affects how the system 
 ordering justifies a model, or the Planner is reclassified and `ARCHITECTURE.md` and
 `RESUME_CLAIMS.md` are corrected to "four LLM agents plus two deterministic components".
 Do not claim five until that is settled.
+
+---
+
+## ADR-028 — Consume MCP with the official SDK, not `langchain-mcp-adapters`
+**Date:** 2026-08-06 · **Status:** accepted · **Amends ADR-014**
+
+`app/mcp/client.py` uses `mcp.Client` from the official Python SDK (v2 line) over
+streamable HTTP. ADR-014's clause "consumed via `langchain-mcp-adapters`" is superseded;
+everything else in ADR-014 — self-authored server, HTTP not stdio, allowlist mandatory —
+stands unchanged.
+
+**Why.** `langchain-mcp-adapters` exists to convert MCP tools into LangChain `StructuredTool`
+objects so a LangChain agent can *choose* to call them. Nothing here works that way: the
+Architect calls the three tools from ordinary Python in a fixed order, and hands the results
+to Pydantic models. Going through the adapter would mean tools returning stringified JSON that
+we then re-parse, which is strictly worse than `session.call_tool()` returning structured
+content. It would also pull LangChain versioning into the hot path — the thing ADR-024 already
+decided against for model calls.
+
+**The deciding factor was testability.** The v2 SDK's `Client` accepts an in-process server
+object as well as a URL, so `tests/test_mcp_client.py` exercises the real protocol, the real
+session ownership and the real typed wrappers with no socket. The adapter offers no equivalent.
+
+**Cost.** `mcp>=2.0` is a young major version; v2 renamed `FastMCP` to `MCPServer` and moved
+transport settings from the constructor to `run()`, so the lower bound is load-bearing. Pinned
+`<3` in both projects.
+
+**Rejected.** `langchain-mcp-adapters` (as written in ADR-014 — an adapter for a use case we
+do not have). Hand-rolling the JSON-RPC client (all the cost of a protocol implementation, none
+of the credit).
+
+---
+
+## ADR-029 — Embeddings get their own provider seam, defaulting to offline hashing
+**Date:** 2026-08-06 · **Status:** accepted · **Flagged: revisit at M3**
+
+`app/llm/embeddings.py` defines an `Embedder` protocol with two implementations, selected by
+`EMBEDDING_PROVIDER`: `hashing` (deterministic, offline, the default) and `openai` (any
+OpenAI-compatible `/embeddings` endpoint).
+
+**Why a separate seam at all.** ADR-008 routes *chat* models per node, and neither provider it
+names serves embeddings — Groq has no embeddings endpoint and the free OpenRouter tier does not
+either. So the existing routing layer has nothing to route, and pgvector needs vectors from
+somewhere for both of its uses (ARCHITECTURE.md section 5).
+
+**Why hashing is the default, stated plainly.** It is a hashed bag-of-tokens projection — the
+hashing trick, a real technique, but **lexical rather than semantic**. It matches "closure" to
+"closures" and not to "captured variable". It is the default because it makes the whole system
+runnable with no key, no model download and no network, which the M1 resume demonstration and
+the M5b frontend both depend on, and because a documentation chunk written about a concept
+usually shares that concept's vocabulary. `blake2b`, not `hash()`: Python's string hash is
+randomised per process and stored vectors must survive a restart.
+
+**What this costs, and where it will bite.** Retrieval quality is the obvious one, and it is
+acceptable for M2 because chunks are already filtered to one concept before the vector search
+runs — the vectors only order a handful of candidates. The place it will *not* be acceptable is
+M3's misconception deduplication, which is the whole point of that feature: two learners
+phrasing the same misunderstanding differently must collapse to one entry, and a lexical
+embedding cannot do that. **M3 must either configure a real embedding provider or descope
+dedup.** Do not report a dedup number measured on hashing embeddings.
+
+**Rejected.** `sentence-transformers` (drags in torch — hundreds of megabytes into a project
+that otherwise runs on two API keys). `fastembed` (much lighter, but still downloads a model at
+first use, so "runs offline" becomes "runs offline after it has been online"). Requiring an
+OpenAI key (kills offline development and adds a paid dependency for one column).
+
+---
+
+## ADR-030 — The curriculum row is created `pending`; the Architect runs inside the graph
+**Date:** 2026-08-06 · **Status:** accepted
+
+`POST /api/sessions` takes a topic, normalizes it, and creates the `topics` and `curricula`
+rows immediately — with `status='pending'` and no concepts when the topic is new. Generation
+happens in the `architect` graph node, on the WebSocket.
+
+**Why not generate in the request.** Grounded generation is MCP retrieval plus one or more
+free-tier model calls: tens of seconds, occasionally a minute. A POST blocked that long has
+nothing to show for it, and the learner cannot be told what is happening. Running it in the
+graph means `architect_progress` and `curriculum` events stream to a connected client, and the
+work is checkpointed like every other node — if the socket drops mid-generation, reconnecting
+resumes rather than restarting.
+
+**Why the row exists before the graph does.** `sessions.enrollment_id` and
+`enrollments.curriculum_id` are both NOT NULL, so a session cannot exist without a curriculum
+to point at. `'pending'` was already a legal `curricula.status` in the M1 schema with
+`concept_count` defaulting to 0 — this uses the schema as designed rather than making it
+nullable, and needed **no migration**.
+
+**Concurrency.** Two learners naming the same new topic simultaneously would both see
+`pending` and both generate. `build_curriculum` takes a transaction-scoped
+`pg_advisory_xact_lock` on the curriculum id; the second waits and then takes the cache hit.
+Transaction-scoped rather than session-scoped so a crash mid-generation cannot leave a topic
+permanently locked.
+
+**Rejected.** Generating in `start_session` (simplest, but a minute-long blocked POST and no
+progress to show). Making `sessions.enrollment_id` nullable (a migration, and a null that every
+later query has to handle, to avoid one placeholder row). A background job with polling (a
+second execution model for one operation, and the WebSocket is already there).
+
+---
+
+## ADR-031 — Diagnostic probing is a three-node cycle, adaptive in Python
+**Date:** 2026-08-06 · **Status:** accepted
+
+`diagnose → await_probe → score_probe → diagnose`. `diagnose` selects the next concept and
+writes the probe, `await_probe` calls `interrupt()` and nothing else, `score_probe` grades and
+propagates. Selection and propagation are plain Python; only the question and the grade come
+from a model.
+
+**Why three nodes rather than a loop inside one.** Each probe suspends on a real interrupt, and
+LangGraph replays a node from its first line on resume. A loop inside one node would regenerate
+every probe already asked on every reconnect. This is exactly the reasoning of ADR-026, applied
+a second time — and that it applies twice is the argument that ADR-026 was a structural insight
+rather than a workaround.
+
+**Why selection is deterministic.** "Probe something that depends on what they just got right,
+or something it depends on if they got it wrong" is graph movement. An LLM would make it slower,
+costlier and non-reproducible, for a decision a breadth-first step already answers — the same
+reasoning as ADR-013 and ADR-027.
+
+**The claim this buys.** Mastery of a concept implies decaying partial credit for its transitive
+prerequisites; failure implies nothing about prerequisites (the learner may know them perfectly
+well) and propagates forward only. That asymmetry is what turns a handful of probes into an
+estimate over the whole graph — measured at 3 probes covering 6 concepts, and it is the concrete
+reason the prerequisite DAG is worth generating at all.
+
+**Consequence, recorded honestly.** This makes the Diagnostician a *hybrid*: deterministic
+selection wrapped around two model calls. It is still an LLM agent — writing a good diagnostic
+probe and judging a free-text answer are both real model work — but the "five agents" wording
+that ADR-027 already flagged now has a second qualifier on it. Settle both at Stage 3.
+
+**Rejected.** A fixed quiz over every concept (no adaptation, and N questions before any
+teaching). One open "what do you already know?" question graded by a model (cheap, but it
+measures self-report rather than knowledge). Probing inside a single node (see above).
 
 ---
 
