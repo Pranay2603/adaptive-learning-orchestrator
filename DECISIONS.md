@@ -275,6 +275,177 @@ a palette to an arbitrary word.
 
 ---
 
+## ADR-020 — uv and pyproject.toml for Python dependencies
+**Date:** 2026-08-06 · **Status:** accepted
+
+`backend/pyproject.toml` plus a committed `uv.lock`. No `requirements.txt`.
+
+**Why.** A real lockfile, so the environment is reproducible rather than approximately
+reproducible. One file holds dependencies, ruff, mypy and pytest configuration instead of five.
+uv also provisions interpreters itself, which is what made ADR-021 a one-line change rather than
+a manual install. Resolution is fast enough that CI in M7 costs seconds.
+
+**Cost.** One more tool a reader must have. Mitigated by `uv` being a single binary.
+
+**Rejected.** `requirements.txt` + pip — maximum familiarity, but no lockfile without adding
+pip-tools anyway, config scattered across `setup.cfg`/`ruff.toml`/`pytest.ini`, and the 3.12
+fallback would have meant installing a second interpreter by hand.
+
+---
+
+## ADR-021 — Pin to Python 3.12, not 3.14
+**Date:** 2026-08-06 · **Status:** accepted
+
+`requires-python = ">=3.12,<3.13"`, with `backend/.python-version` pinning 3.12. uv provisions
+it; the system 3.14 is left alone.
+
+**Why.** The full tree was tested on 3.14 first, and it did resolve, install and import. But
+Langfuse 2.x emits `SyntaxWarning: 'return' in a 'finally' block` on import there — a warning
+3.14 newly introduced — which is direct evidence the pinned observability client is not tested
+against it. `CLAUDE.md` already nominated 3.12 as the known-good fallback, and this stage's exit
+criterion is about durable persistence: interpreter novelty is a confounder worth spending
+nothing on. The cost of taking 3.12 is zero because uv installs it automatically.
+
+**Revisit.** When Langfuse v3 is adopted (ADR-023), re-test 3.13/3.14 at the same time.
+
+**Rejected.** 3.14 (works today, but the whole dependency tree is validated elsewhere).
+3.13 (would also work, but inventing a third option when the docs already blessed 3.12 is churn).
+
+---
+
+## ADR-022 — A `stub` LLM provider as a first-class routing target
+**Date:** 2026-08-06 · **Status:** accepted
+
+Alongside `groq` and `openrouter`, a third provider `stub` returns scripted responses and never
+opens a socket. It is selected the same way as any other — `LLM_ROUTE_TUTOR=stub:tutor`.
+
+**Why.** Tests then exercise the *real* router, the *real* repair loop and the *real* graph, with
+only the network replaced. That is a materially stronger test than patching an agent's internals,
+because a wiring mistake still fails the test. It also makes the whole system runnable offline,
+which the M1 resume demonstration and the M5b frontend work both need.
+
+**Cost.** A production enum accepts a test-only value. Accepted because the alternative —
+monkeypatching provider internals per test — couples every test to the shape of the code it is
+testing.
+
+**Rejected.** `unittest.mock` on the provider (couples tests to internals). A separate fake
+router injected everywhere (duplicates routing logic, so routing bugs go untested). Recorded
+HTTP cassettes (brittle, and a rotated free model id silently invalidates the whole set).
+
+---
+
+## ADR-023 — Langfuse v2, single container
+**Date:** 2026-08-06 · **Status:** accepted · **Flagged: revisit at M7**
+
+Self-hosted Langfuse pinned to the `2` image line (currently 2.95.11), one container plus its own
+database inside the existing Postgres. The Python SDK is pinned `>=2.57,<3` to match.
+
+**Why.** Langfuse v3 self-hosting additionally requires ClickHouse, Redis and MinIO — six
+services locally where v2 needs one, and ClickHouse alone would dominate the single hosted
+instance ADR-016 deliberately kept small. ADR-015 already described this as "one more container
+in a compose stack that already exists"; v3 is not that.
+
+**Cost, and it is real.** The v2 line is legacy. Its Python SDK also could not be used with the
+LangChain callback handler without additionally pinning `langchain<1` — which is what pushed
+ADR-024.
+
+**Mitigation.** All tracing goes through `app/llm/tracing.py`, which is ~200 lines and the only
+module that imports Langfuse. Moving to v3 means rewriting that file and the compose service.
+
+**Revisit trigger.** At M7, if the chosen host makes the v3 stack affordable, or if v2 stops
+receiving security fixes.
+
+**Rejected.** Langfuse v3 self-hosted (current, but six containers locally and unaffordable in
+M7). Langfuse Cloud (trivial, but loses the "ran observability in my own infra" story that
+ADR-015 exists for). LangSmith (already rejected in ADR-015).
+
+---
+
+## ADR-024 — Talk to models with the OpenAI SDK directly, not LangChain chat models
+**Date:** 2026-08-06 · **Status:** accepted
+
+`app/llm/` uses `openai.AsyncOpenAI` against both providers, switching `base_url` and `api_key`.
+No `langchain-openai`, no `ChatOpenAI`, no `with_structured_output`.
+
+**Why.** Groq and OpenRouter both speak the OpenAI chat-completions format, so one client covers
+both and the provider abstraction is ours rather than inherited. More importantly, the
+structured-output repair loop (ADR-009) is the seam this project is *about* — schema, validate,
+name the specific violation, re-ask, then promote to a fallback model. Delegating that to
+`with_structured_output` would hide the one piece of machinery that makes a weak free-tier model
+usable. Fewer dependencies in the hot path also means fewer version pins, which mattered given
+ADR-023.
+
+**Not a contradiction of ADR-014.** That ADR mandates `langchain-mcp-adapters` for *consuming the
+MCP server*, which is a separate concern arriving in Stage 2. `langchain-core` is already present
+transitively via LangGraph.
+
+**Rejected.** `ChatOpenAI` for both providers (one adapter, but drags LangChain versioning into
+every model call and obscures the repair loop). `langchain-groq` + `langchain-openai` (two
+adapters for one wire format).
+
+---
+
+## ADR-025 — Typed event envelopes on the WebSocket
+**Date:** 2026-08-06 · **Status:** accepted
+
+Every WebSocket frame in both directions is a JSON object with a `type` discriminator, defined as
+a Pydantic discriminated union in `app/schemas/events.py`.
+
+**Why.** The tutoring channel is bidirectional and carries far more than tokens: interrupt
+prompts, grades, mastery deltas, degradation banners (ADR-011), session lifecycle. Raw token
+strings cannot express any of that without a parallel REST poll — which would undercut the resume
+UX that is the product's differentiator. The union also generates cleanly into a TypeScript
+discriminated union in M5b, so the protocol has one definition rather than two that drift.
+
+**Rejected.** Raw token strings (simplest streaming path, but the client cannot distinguish a
+token from a question from an error). Server-Sent Events (unidirectional; answers would need a
+separate channel).
+
+---
+
+## ADR-026 — The interrupt gets its own node
+**Date:** 2026-08-06 · **Status:** accepted
+
+`teach` streams the lesson and generates the question; a separate, side-effect-free
+`await_learner` node calls `interrupt()`.
+
+**Why.** LangGraph re-executes a node from its first line when a thread resumes. An `interrupt()`
+at the end of `teach` would therefore re-run lesson generation and item generation on every
+resume — two model calls per reconnect, and a second copy of the lesson streamed at the learner.
+Isolating the interrupt makes resuming free and idempotent, which matters because resuming is the
+thing this project is built to demonstrate.
+
+**Consequence.** Item generation lives in `teach` rather than `assess`, because the question must
+exist before the graph suspends.
+
+**Rejected.** `interrupt()` at the end of `teach` (fewer nodes, but pays for the whole turn again
+on every reconnect). Splitting item generation into a fourth node (one more checkpoint write per
+turn for no behavioural gain).
+
+---
+
+## ADR-027 — The M1 Planner is deterministic
+**Date:** 2026-08-06 · **Status:** accepted · **Flagged: revisit at Stage 3**
+
+`app/agents/planner.py` computes the DAG frontier in Python — prerequisite satisfaction and
+mastery thresholds — with no model call.
+
+**Why.** Selecting from a prerequisite graph by "prerequisites met, mastery below threshold" is a
+traversal. An LLM would make it slower, costlier and non-reproducible for no gain, which is the
+same reasoning ADR-013 applies to the Progress Tracker.
+
+**Tension to resolve, recorded honestly.** `ARCHITECTURE.md` section 2 describes "five LLM agents
+and one deterministic reducer", and lists the Planner among the five. As built it is a second
+deterministic component. This does not affect M1, but it affects how the system is described:
+"five agents" would be overstating it if the Planner stays as it is.
+
+**Revisit at Stage 3**, when the Planner merges three queues rather than one. Either the merge
+ordering justifies a model, or the Planner is reclassified and `ARCHITECTURE.md` and
+`RESUME_CLAIMS.md` are corrected to "four LLM agents plus two deterministic components".
+Do not claim five until that is settled.
+
+---
+
 <!-- Template for new entries:
 
 ## ADR-NNN — <title>

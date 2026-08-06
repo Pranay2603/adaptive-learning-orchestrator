@@ -108,24 +108,51 @@ docs/adr/          long-form ADRs (short ones live in DECISIONS.md)
 
 ## Running locally
 
-> Not yet implemented — this section is the target contract, filled in during M1.
+Working as of M1. Lines marked *(M2+)* are not built yet.
 
 ```bash
-cp .env.example .env          # then fill in the blanks
+cp .env.example .env          # works as-is locally; add GROQ_API_KEY for real models
 
-docker compose -f infra/docker-compose.yml up -d    # postgres + langfuse
-cd backend && alembic upgrade head
-uvicorn app.main:app --reload                        # http://localhost:8000
+docker compose -f infra/docker-compose.yml up -d    # postgres+pgvector, langfuse :3001
+cd backend
+uv sync                                              # creates .venv, installs from uv.lock
+uv run alembic upgrade head
+uv run python -m app --reload                        # http://localhost:8000
 
-cd ../mcp-server && python -m src.server             # http://localhost:8090
-cd ../frontend && npm run dev                        # http://localhost:3000
+cd ../mcp-server && python -m src.server             # :8090   (M2+)
+cd ../frontend && npm run dev                        # :3000   (M5b+)
 ```
 
-**Toolchain verified on this machine:** git 2.51, Python 3.14, Node 24.15, npm 11.12, Docker 29.5.
+**Quality gate** — all three must pass before a commit:
 
-> ⚠️ Python 3.14 is very new. If dependency resolution fails on `langgraph`, `psycopg`,
-> or `pgvector`, create the venv against **3.12** instead — this is a known-good fallback,
-> not a defeat.
+```bash
+cd backend
+uv run pytest                  # needs Postgres up; creates and migrates alo_test
+uv run ruff check . && uv run ruff format --check .
+uv run mypy app
+```
+
+**Prove the checkpointer still works** (the M1 exit criterion, re-runnable any time):
+
+```bash
+cd backend && uv run python -m scripts.verify_resume
+```
+
+### Things that will bite you
+
+- **`python -m app`, not `uvicorn app.main:app`.** uvicorn picks its event loop with an explicit
+  `loop_factory` that returns `ProactorEventLoop` on Windows and ignores the process policy —
+  and psycopg's async mode cannot run on that loop. It surfaces as a 30-second pool timeout that
+  points nowhere near the cause. `app/core/runtime.py` and `app/__main__.py` handle it; any new
+  entry point that opens a database connection must call `configure_event_loop_policy()` first.
+- **Python is pinned to 3.12** (ADR-021), provisioned by uv. The system 3.14 is not used. 3.14
+  was tested and does work, but Langfuse 2.x is not clean on it.
+- **`uv.lock` is committed.** Use `uv sync`, not `uv pip install`.
+- Run the backend commands from `backend/`. Alembic reads `DATABASE_URL` through
+  `app.core.config`, so `alembic.ini` holds no credentials.
+
+**Toolchain verified on this machine:** git 2.51, Python 3.12.12 (via uv) / 3.14 system,
+Node 24.15, npm 11.12, Docker 29.5, uv 0.9.7.
 
 ---
 

@@ -7,7 +7,9 @@ A multi-agent AI tutoring system. Name any technical topic and it fetches real d
 builds a validated prerequisite graph of concepts, diagnoses what you already know, then
 teaches, assesses, and adapts — remembering everything across sessions.
 
-**🚧 In development.** Milestone 0 of 7 complete (foundation and documentation).
+**🚧 In development.** Milestone 1 of 7 complete — the end-to-end spine runs: a session teaches a
+concept, grades an answer, updates mastery, and **survives the backend process being killed
+mid-lesson**.
 
 ---
 
@@ -16,9 +18,9 @@ teaches, assesses, and adapts — remembering everything across sessions.
 Most "AI tutor" projects are one LLM call behind a chat box. This one is a **stateful,
 multi-agent system**:
 
-- **Five agents plus a deterministic state reducer** coordinate through a LangGraph state
-  machine — Curriculum Architect, Diagnostician, Planner, Tutor, Assessor, and a non-LLM
-  Progress Tracker.
+- **Multiple specialised agents plus deterministic components** coordinate through a LangGraph
+  state machine — Curriculum Architect, Diagnostician, Planner, Tutor, Assessor, and a non-LLM
+  Progress Tracker. Mastery maths and scheduling are plain Python on purpose (ADR-013).
 - **Curricula are generated, not hardcoded.** The Architect retrieves real documentation
   through a self-authored MCP server and emits a prerequisite DAG with per-concept citations.
   The graph is then validated in code — cycle detection, prerequisite resolution, orphan
@@ -82,47 +84,69 @@ are logged in [`DECISIONS.md`](./DECISIONS.md).
 
 ## Getting started
 
-> Setup is finalized in M1. This is the target contract.
-
-**Prerequisites:** Docker, Python 3.12+, Node 20+
+**Prerequisites:** Docker, [uv](https://docs.astral.sh/uv/), Node 20+ *(frontend, from M5b)*.
+uv installs Python 3.12 itself — no system Python needed.
 
 ```bash
 git clone <repo-url>
 cd adaptive-learning-orchestrator
 
 cp .env.example .env
-# Fill in: GROQ_API_KEY, OPENROUTER_API_KEY, JWT_SECRET_KEY, SEARCH_API_KEY
+# Runs as-is locally. Add GROQ_API_KEY to use real models instead of the stub.
 
-# Infrastructure (Postgres + pgvector, Langfuse)
+# Infrastructure: Postgres + pgvector, and Langfuse on :3001
 docker compose -f infra/docker-compose.yml up -d
 
 # Backend
 cd backend
-python -m venv .venv && .venv\Scripts\activate     # Windows
-pip install -r requirements.txt
-alembic upgrade head
-uvicorn app.main:app --reload                       # :8000
-
-# MCP server
-cd ../mcp-server && python -m src.server            # :8090
-
-# Frontend
-cd ../frontend && npm install && npm run dev        # :3000
+uv sync
+uv run alembic upgrade head
+uv run python -m app --reload                       # :8000, docs at /docs
 ```
 
-Generate a JWT secret:
+> Use `python -m app`, not `uvicorn` directly. uvicorn selects a `ProactorEventLoop` on Windows,
+> which psycopg's async mode cannot use.
+
+Later milestones:
+
+```bash
+cd ../mcp-server && python -m src.server            # :8090   (M2)
+cd ../frontend && npm install && npm run dev        # :3000   (M5b)
+```
+
+Generate a JWT secret (needed from M6):
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(64))"
 ```
 
 ---
 
+## See the resume behaviour for yourself
+
+The claim this project is built around is that a session survives the backend dying. It is
+scripted, so it can be checked rather than believed:
+
+```bash
+cd backend && uv run python -m scripts.verify_resume
+```
+
+It teaches a concept, stops at the question, **hard-kills the backend process**, starts a new
+one, reconnects with only the session id, and asserts it comes back to the same question with the
+same context — then answers it and watches mastery move.
+
+---
+
 ## Tests
 
 ```bash
-cd backend && pytest                 # unit, API, and graph-transition tests
-cd frontend && npm run typecheck && npm test
+cd backend
+uv run pytest                 # graph transitions, repair loop, API, WebSocket, mastery rules
+uv run ruff check .
+uv run mypy app
 ```
+
+Tests need Postgres running; they create and migrate their own `alo_test` database and route
+every agent at a stub model provider, so no API key and no network are required.
 
 ---
 

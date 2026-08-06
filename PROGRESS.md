@@ -2,8 +2,8 @@
 
 Updated at the end of **every** work session. This is how context survives between sessions.
 
-**Last updated:** 2026-08-06 — end of M0
-**Current milestone:** M0 complete → M1 next (awaiting go-ahead)
+**Last updated:** 2026-08-06 — end of M1
+**Current milestone:** M1 complete → M2 next (awaiting go-ahead)
 
 ---
 
@@ -14,8 +14,8 @@ Each milestone ends with a check-in before the next begins.
 | # | Milestone | Goal | Status |
 |---|---|---|---|
 | **M0** | Foundation & docs | Repo, structure, decision log, milestone plan | ✅ done |
-| **M1** | Thin end-to-end slice | One topic → one concept → one lesson → one graded answer, persisted | ⬜ next |
-| **M2** | Full agent pipeline | All five agents + reducer wired; grounded DAG generation via MCP | ⬜ |
+| **M1** | Thin end-to-end slice | One topic → one concept → one lesson → one graded answer, persisted | ✅ done |
+| **M2** | Full agent pipeline | All five agents + reducer wired; grounded DAG generation via MCP | ⬜ next |
 | **M3** | Adaptation layer | Misconceptions, FSRS, pace modulation, multi-enrollment | ⬜ |
 | **M4** | Assessment hardening | Sandboxed execution grading behind the `Assessor` seam | ⬜ |
 | **M5a** | Design direction | Palette, typography, layout, product name — proposed and signed off | ⬜ |
@@ -23,7 +23,7 @@ Each milestone ends with a check-in before the next begins.
 | **M6** | Security & quality | Auth hardening, rate limiting, validation, test coverage, evals | ⬜ |
 | **M7** | Deploy | Compose → hosted instance, CI/CD, README screenshots | ⬜ |
 
-**9 stages total; 8 remaining.** Each runs in its own chat — see `STAGE_PROMPTS.md`.
+**9 stages total; 7 remaining.** Each runs in its own chat — see `STAGE_PROMPTS.md`.
 
 ### M1 — Thin end-to-end slice
 The point is a working spine, not a complete system. Deliberately narrow:
@@ -39,6 +39,7 @@ The point is a working spine, not a complete system. Deliberately narrow:
 - Langfuse wired from the first LLM call
 
 **Exit criterion:** a session survives a process restart and resumes at the same node.
+✅ **Met and verified** — `backend/scripts/verify_resume.py`, see the M1 session log below.
 
 ### M2 — Full agent pipeline
 - `mcp-server/`: `list_curated_sources`, `search_docs`, `fetch_page` + allowlist
@@ -120,6 +121,64 @@ emoji standing in for visual design.
 - Product name still unset (ADR-019); deliberate, resolved at M5 design phase
 
 **Next session:** M1, starting with compose + config + the LLM provider abstraction.
+
+---
+
+### 2026-08-06 — M1
+
+**Exit criterion: MET.** `uv run python -m scripts.verify_resume` starts the backend, teaches a
+concept, stops at the question, **hard-kills the process** (`TerminateProcess`, no shutdown hook,
+no flush), starts a *different* backend process, reconnects knowing only the session id, and gets
+back the identical question and assessment item. 16/16 checks pass. Killing rather than stopping
+gracefully is the point: nothing in memory can bridge the two halves, so only the Postgres
+checkpoint can.
+
+**Built**
+- `infra/docker-compose.yml` — Postgres 16 + pgvector 0.8.6, Langfuse 2.95.11, healthchecks,
+  `init-db/` creating the extension and the Langfuse database
+- `app/core/` — pydantic-settings config over every `.env` key with route/DSN validators;
+  structlog pipeline (console locally, JSON elsewhere) unified with uvicorn's logs; exception
+  hierarchy carrying `code` + `degradable`, encoding ADR-011 as data rather than scattered
+  `except` clauses
+- `app/db/` — SQLAlchemy 2.0 models for all 14 tables of ARCHITECTURE §5, HNSW indexes on both
+  vector columns; Alembic baseline migration; `alembic check` clean
+- `app/llm/` — Groq + OpenRouter + `stub` behind one `ChatProvider` protocol; per-node routing
+  from `LLM_ROUTE_*`; structured-output helper doing schema → validate → repair-with-the-specific-
+  error → fallback route → `StructuredOutputError`; Langfuse tracing in the router, so no model
+  call can be added untraced
+- `app/graph/` — `TutorState` per ARCHITECTURE §4; `plan → teach → await_learner → assess →
+  track → route_next`; `AsyncPostgresSaver` on a pooled connection opened in the lifespan
+- `app/agents/` — hardcoded 3-concept curriculum seeded into the real schema (no Architect);
+  Tutor with teach/remediate/review modes; **`Assessor` protocol + `RubricAssessor` + factory**,
+  the M4 seam; deterministic frontier Planner
+- `app/services/` — mastery arithmetic and pace modulation, pure functions (ADR-013)
+- `app/api/` — `POST /api/sessions`, `WS /api/sessions/{id}/ws` with typed envelopes
+- `backend/scripts/` — `demo_server.py`, `verify_resume.py`
+- `.gitattributes` normalising line endings ahead of the frontend
+
+**Verified, not assumed**
+- 60 tests pass; `ruff check` clean; `mypy app` clean across 44 files
+- Langfuse received the run: 1 trace, 7 observations — one span per node, one generation per
+  model call, with model and latency attached
+- Degradation paths tested, not just happy paths: repair loop exhaustion, fallback promotion,
+  429 skipping repair, `could_not_evaluate` leaving mastery untouched without killing the session,
+  and the escalation guard blocking a concept
+
+**Decisions made** — ADR-020 … ADR-027, see `DECISIONS.md`
+
+**Open questions / risks**
+- **ADR-027 — the Planner is deterministic, and ARCHITECTURE §2 says "five LLM agents".** As
+  built the Planner is a graph traversal with no model call, which is correct for M1 but makes it
+  a *second* deterministic component. Needs settling at Stage 3, when it merges three queues.
+  Until then **do not claim "five agents"** — `RESUME_CLAIMS.md` has been softened accordingly.
+- Langfuse v2 is legacy (ADR-023). Contained to `app/llm/tracing.py`; revisit at M7.
+- Two Windows-specific traps, both solved but worth knowing: psycopg's async mode cannot use
+  `ProactorEventLoop`, and uvicorn picks that loop via an explicit `loop_factory` that ignores
+  the process policy. Hence `python -m app` rather than a bare `uvicorn` invocation.
+- ADR-008 model tiering is still the top risk; the formal check is the M2 gate. Nothing in M1
+  exercised a real free-tier model, so that risk is entirely unmeasured so far.
+
+**Next session:** M2 — the MCP server, the Curriculum Architect, and the DAG validator.
 
 ---
 

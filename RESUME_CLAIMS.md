@@ -11,14 +11,39 @@ they don't have to be reconstructed at the end.
 
 ---
 
+## Demonstrated (M1)
+
+Each of these is backed by something runnable today, named alongside it.
+
+- Built a **LangGraph state machine with durable Postgres checkpointing** in which a tutoring
+  session survives the backend process being **killed mid-lesson** and resumes at the same node
+  with full context — same question, same assessment item, same learner state.
+  *Demo: `uv run python -m scripts.verify_resume` — hard-kills the process and asserts 16 checks.*
+- Implemented a **schema-validated structured-output layer** for unreliable free-tier models:
+  Pydantic contract → validate in code → repair prompt naming the specific violation → automatic
+  promotion to a fallback model → bounded failure. Provider errors skip repair entirely, since
+  there is nothing to repair when no response arrived.
+  *Demo: 17 tests covering exhaustion, fallback promotion, 429 handling and loop termination.*
+- Designed a **two-layer persistence model** separating LangGraph checkpoints from durable
+  learner state, so the dashboard queries progress without instantiating an agent graph.
+  *14 application tables under Alembic; the checkpointer's tables are explicitly excluded from
+  autogenerate so a migration can never drop them.*
+- Built a **per-node model routing layer** where changing which model an agent uses is an
+  environment variable, not a code change — with a stub provider as a first-class route, so the
+  full graph runs offline and tests exercise real routing rather than mocks.
+- Instrumented the system with **self-hosted Langfuse** from the first model call: one trace per
+  session, one span per graph node, one generation per model call, with repair retries and
+  degradations recorded as countable events rather than log text.
+
 ## Confirmed by architecture (M0)
 
-- Orchestrated a **5-agent LangGraph state machine** with durable Postgres checkpointing,
-  supporting mid-session suspension and cross-session resume.
-- Designed a **two-layer persistence model** separating graph checkpoints from durable learner
-  state, so analytics queries don't require instantiating an agent graph.
 - Authored a **Model Context Protocol server** for grounded curriculum retrieval — consumed by
-  the agent graph and interoperable with any MCP client.
+  the agent graph and interoperable with any MCP client. *(built in M2)*
+
+> **Wording note, deliberate.** Earlier drafts said "5-agent". As built, the Planner is
+> deterministic (ADR-027), which makes two non-LLM components rather than one. Until that is
+> settled at Stage 3, do not write "five agents" anywhere. "Multi-agent" is safe; a specific
+> count is not.
 
 ## Pending measurement
 
@@ -57,3 +82,11 @@ they don't have to be reconstructed at the end.
   unused manifest, and it cost roughly a week of the timeline.
 - **Degrade, never crash.** Every failure mode has a designed response — MCP down, DAG repair
   exhausted, sandbox timeout, 429s. A demo that dies on a network blip isn't demoable.
+- **Why the interrupt is its own graph node.** LangGraph replays a node from its first line on
+  resume, so putting `interrupt()` at the end of the teach node would re-run lesson generation on
+  every reconnect — two model calls and a duplicate lesson streamed at the learner. Isolating it
+  in a side-effect-free node makes resuming free. This is the kind of detail that separates
+  having read the docs from having shipped on it.
+- **Why "could not evaluate" is a first-class grade.** A grader outage is not evidence the
+  learner was wrong. It is recorded on the attempt, leaves mastery untouched, and the session
+  continues — tested explicitly, because the tempting shortcut is to score it zero.

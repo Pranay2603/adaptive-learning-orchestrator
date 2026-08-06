@@ -1,6 +1,6 @@
 # Stage Prompts
 
-**9 stages total. M0 is done — 8 remain.**
+**9 stages total. M0 and M1 are done — 7 remain.**
 
 Run one stage per fresh chat. Copy the whole block for that stage and paste it as your first
 message. Each prompt is self-contained and assumes no memory of any previous conversation.
@@ -11,7 +11,7 @@ reflects reality. The docs are the only handoff between chats.
 | Stage | Milestone | Status |
 |---|---|---|
 | 0 | Foundation & docs | ✅ done |
-| 1 | Thin end-to-end slice | ⬜ |
+| 1 | Thin end-to-end slice | ✅ done |
 | 2 | Full agent pipeline | ⬜ |
 | 3 | Adaptation layer | ⬜ |
 | 4 | Assessment hardening | ⬜ |
