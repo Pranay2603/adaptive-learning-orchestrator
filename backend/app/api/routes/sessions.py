@@ -31,6 +31,16 @@ class StartSessionRequest(BaseModel):
         default=None,
         description="Identifies the learner. Created on first use. Temporary until M6 auth.",
     )
+    topic: str | None = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "Any technical topic, e.g. 'Rust ownership' or 'PostgreSQL indexing'. "
+            "Normalized and used as the curriculum cache key, so two learners naming "
+            "the same topic share one generated graph. A topic nobody has studied "
+            "yet is built by the Curriculum Architect on the WebSocket, not here."
+        ),
+    )
     resume: bool = Field(
         default=True,
         description=(
@@ -47,7 +57,10 @@ class StartSessionResponse(BaseModel):
     learner_id: uuid.UUID
     enrollment_id: uuid.UUID
     topic: str
+    #: 'pending' means the Curriculum Architect has not run for this topic yet.
+    #: It runs on the WebSocket, so the client should connect and watch.
     curriculum_status: str
+    curriculum_id: uuid.UUID
     difficulty_level: int
     mastery: dict[str, float]
     resumed: bool
@@ -65,7 +78,12 @@ async def create_session(
     payload: StartSessionRequest,
     db: AsyncSession = Depends(get_db),
 ) -> StartSessionResponse:
-    started = await start_session(db, learner_email=payload.learner_email, resume=payload.resume)
+    started = await start_session(
+        db,
+        learner_email=payload.learner_email,
+        topic=payload.topic,
+        resume=payload.resume,
+    )
     return StartSessionResponse(
         session_id=started.session_id,
         thread_id=started.thread_id,
@@ -73,6 +91,7 @@ async def create_session(
         enrollment_id=started.enrollment_id,
         topic=started.topic,
         curriculum_status=started.curriculum_status,
+        curriculum_id=started.curriculum_id,
         difficulty_level=started.difficulty_level,
         mastery=started.mastery,
         resumed=started.resumed,

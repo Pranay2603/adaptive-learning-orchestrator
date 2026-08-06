@@ -1,5 +1,12 @@
 """Graph nodes.
 
+    entry ─┬─► architect ─► diagnose        (topic not yet built)
+           ├─► diagnose                     (cached graph, new learner)
+           └─► plan                         (returning learner)
+
+    diagnose ─┬─► await_probe ─► score_probe ─► diagnose      (probing loop)
+              └─► plan                                        (baseline done)
+
     plan ─► teach ─► await_learner ─► assess ─► track ─► route_next
                      (interrupt)                            │
                         ┌───────────────────────────────────┤
@@ -7,11 +14,18 @@
                         ├─► plan    advance
                         └─► END     turn budget spent, or nothing left to do
 
-**Why ``await_learner`` is its own node.** LangGraph re-executes a node from its
-first line when a thread resumes, so an ``interrupt()`` placed at the end of
+**Why the interrupts are their own nodes.** LangGraph re-executes a node from
+its first line when a thread resumes, so an ``interrupt()`` placed at the end of
 ``teach`` would re-run the lesson generation on every resume -- two LLM calls
-and a second copy of the lesson streamed to the learner. Isolating the
-interrupt in a node that does nothing else makes resuming free and idempotent.
+and a second copy of the lesson streamed to the learner. Isolating the interrupt
+in a node that does nothing else makes resuming free and idempotent (ADR-026).
+``await_probe`` exists for the same reason and follows the same shape.
+
+**Why the diagnostic is a three-node cycle** rather than a loop inside one node:
+each probe suspends on a real interrupt, so re-entering the node on resume must
+not re-generate the question. ``diagnose`` decides and writes the probe,
+``await_probe`` waits, ``score_probe`` grades and propagates, and control
+returns to ``diagnose`` to decide again.
 
 Nodes never raise into the graph. A failure becomes a ``NodeError`` in state
 and a ``degraded`` event to the client (ADR-011): the learner should always end
@@ -30,13 +44,31 @@ from langgraph.types import interrupt
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from app.agents.architect import build_curriculum
 from app.agents.assessor import get_assessor
+from app.agents.diagnostician import (
+    Diagnostician,
+    DiagnosticState,
+    build_nodes,
+    finalize,
+    propagate,
+    select_probe,
+)
 from app.agents.planner import Planner
 from app.agents.tutor import Tutor
 from app.core.config import get_settings
 from app.core.exceptions import AloError
 from app.core.logging import get_logger, log_exception
-from app.db.models import AssessmentItem, Attempt, Concept, ConceptEdge, Enrollment, Mastery
+from app.db.models import (
+    AssessmentItem,
+    Attempt,
+    Concept,
+    ConceptEdge,
+    Curriculum,
+    Enrollment,
+    Mastery,
+    Topic,
+)
 from app.db.session import session_scope
 from app.graph.state import TutorState, current_plan_item
 from app.llm import tracing
@@ -46,11 +78,14 @@ from app.schemas.agents import (
     MisconceptionReport,
     NodeError,
     PlanItem,
+    RetrievedChunk,
 )
 from app.schemas.events import (
     AssessmentEvent,
     ConceptStartedEvent,
+    CurriculumEvent,
     DegradedEvent,
+    DiagnosticEvent,
     InterruptEvent,
     MasteryEvent,
     NodeEnterEvent,
@@ -58,6 +93,7 @@ from app.schemas.events import (
     TutorDoneEvent,
 )
 from app.services.mastery import MASTERY_THRESHOLD, next_difficulty, update_mastery
+from app.services.retrieval import retrieve_for_concept
 
 logger = get_logger(__name__)
 
@@ -99,11 +135,19 @@ def _degrade(node: str, exc: Exception) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def load_concept_context(concept_id: uuid.UUID, topic: str) -> ConceptContext:
+async def load_concept_context(
+    concept_id: uuid.UUID, topic: str, *, retrieve: bool = True
+) -> ConceptContext:
     """Build the Tutor/Assessor input contract for one concept.
 
     Agents get this rather than an ORM object, so they hold no database session
     and stay testable without one.
+
+    ``retrieve`` pulls the nearest ``concept_sources`` chunks by pgvector
+    similarity (ADR-004). It is skipped for diagnostic probes: a probe asks
+    what the learner already knows, and handing the model the documentation
+    would produce a question written from the source rather than from the
+    concept.
     """
     async with session_scope() as session:
         concept = await session.get(Concept, concept_id)
@@ -119,6 +163,24 @@ async def load_concept_context(concept_id: uuid.UUID, topic: str) -> ConceptCont
             )
         ).all()
 
+        sources: list[RetrievedChunk] = []
+        if retrieve:
+            objectives = " ".join(concept.objectives or [])
+            chunks = await retrieve_for_concept(
+                session,
+                concept_id=concept_id,
+                query=f"{concept.title}. {concept.summary} {objectives}".strip(),
+            )
+            sources = [
+                RetrievedChunk(
+                    url=chunk.url,
+                    title=chunk.title,
+                    content=chunk.content,
+                    similarity=chunk.similarity,
+                )
+                for chunk in chunks
+            ]
+
         return ConceptContext(
             concept_id=concept.id,
             slug=concept.slug,
@@ -128,12 +190,444 @@ async def load_concept_context(concept_id: uuid.UUID, topic: str) -> ConceptCont
             difficulty=concept.difficulty,
             topic=topic,
             prerequisite_titles=list(prerequisite_titles),
+            sources=sources,
         )
+
+
+async def _load_diagnostic_graph(
+    curriculum_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Concepts plus edges, keyed by slug, for the Diagnostician."""
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(
+                    Concept.id,
+                    Concept.slug,
+                    Concept.title,
+                    Concept.summary,
+                    Concept.difficulty,
+                    Concept.position,
+                )
+                .where(Concept.curriculum_id == curriculum_id)
+                .order_by(Concept.position)
+            )
+        ).all()
+
+        prerequisite = Concept.__table__.alias("prerequisite")
+        dependent = Concept.__table__.alias("dependent")
+        edges = (
+            await session.execute(
+                select(prerequisite.c.slug, dependent.c.slug)
+                .select_from(ConceptEdge)
+                .join(prerequisite, prerequisite.c.id == ConceptEdge.prerequisite_id)
+                .join(dependent, dependent.c.id == ConceptEdge.concept_id)
+                .where(ConceptEdge.curriculum_id == curriculum_id)
+            )
+        ).all()
+
+    return build_nodes(
+        [(r[0], r[1], r[2], r[3], r[4], r[5]) for r in rows],
+        [(e[0], e[1]) for e in edges],
+    )
+
+
+def _diagnostic_state(state: TutorState) -> DiagnosticState:
+    """Rebuild the probing state from the checkpoint.
+
+    Held as plain dicts and lists in :class:`TutorState` rather than as the
+    dataclass, because everything in state has to survive a round trip through
+    LangGraph's serialiser.
+    """
+    return DiagnosticState(
+        estimates=dict(state.get("diagnostic_estimates") or {}),
+        probed=list(state.get("diagnostic_probed") or []),
+        last_correct=state.get("diagnostic_last_correct"),
+        last_slug=state.get("diagnostic_last_slug"),
+    )
 
 
 # ---------------------------------------------------------------------------
 # Nodes
 # ---------------------------------------------------------------------------
+
+
+async def entry_node(state: TutorState) -> dict[str, Any]:
+    """Load the facts the entry router branches on.
+
+    A node rather than a bare conditional edge because it reads the database.
+    Keeping the I/O here leaves :func:`route_entry` a pure function of state,
+    which is what makes the three-way entry branch testable without Postgres.
+    """
+    emit(NodeEnterEvent(node="entry"))
+
+    try:
+        async with session_scope() as session:
+            enrollment = await session.get(Enrollment, state["enrollment_id"])
+            if enrollment is None:
+                raise AloError("enrollment missing", enrollment_id=str(state["enrollment_id"]))
+
+            curriculum = await session.get(Curriculum, enrollment.curriculum_id)
+            if curriculum is None:
+                raise AloError("curriculum missing", id=str(enrollment.curriculum_id))
+
+            topic_row = await session.get(Topic, curriculum.topic_id)
+            populated = await session.scalar(
+                select(Concept.id).where(Concept.curriculum_id == curriculum.id).limit(1)
+            )
+            # No mastery row for this enrollment means nobody has measured this
+            # learner on this curriculum yet. Cheaper and more honest than a
+            # "diagnosed" flag that could disagree with the data it describes.
+            measured = await session.scalar(
+                select(Mastery.concept_id).where(Mastery.enrollment_id == enrollment.id).limit(1)
+            )
+            rows = (
+                await session.execute(
+                    select(Concept.slug, Mastery.score)
+                    .join(Mastery, Mastery.concept_id == Concept.id)
+                    .where(Mastery.enrollment_id == enrollment.id)
+                )
+            ).all()
+    except Exception as exc:
+        return {**_degrade("entry", exc), "end_reason": "plan_exhausted"}
+
+    status = curriculum.status if populated is not None else "pending"
+    mastery = {slug: score for slug, score in rows}
+
+    if populated is not None:
+        # A cache hit skips the architect node entirely (ADR-003), so this is
+        # the only place the client would otherwise learn what it is being
+        # taught from -- including whether the stored graph is degraded.
+        metadata = curriculum.generation_metadata or {}
+        emit(
+            CurriculumEvent(
+                curriculum_id=curriculum.id,
+                topic=topic_row.raw_label if topic_row else state.get("topic", ""),
+                status=status,
+                concept_count=curriculum.concept_count,
+                cached=True,
+                grounded=bool(metadata.get("grounded", status == "grounded")),
+                sources_retrieved=int(metadata.get("sources_retrieved", 0)),
+                dag_repairs=int(metadata.get("dag_repairs", 0)),
+                degraded_reason=str(metadata.get("degraded_reason", "")),
+            )
+        )
+
+    return {
+        "curriculum_id": curriculum.id,
+        "curriculum_status": status,
+        "topic": (topic_row.raw_label if topic_row else state.get("topic", "")),
+        "diagnostic_complete": measured is not None,
+        "mastery": mastery,
+        "diagnostic_estimates": dict(mastery),
+        "difficulty_level": enrollment.difficulty_level,
+    }
+
+
+async def architect_node(state: TutorState) -> dict[str, Any]:
+    """Build the concept DAG for a topic nobody has studied yet.
+
+    Runs once per normalized topic; every later learner takes the cached graph
+    (ADR-003). This is the expensive, unreliable call the whole validation and
+    repair apparatus exists to survive, so it degrades in three stages rather
+    than failing: ungrounded if MCP is unreachable, flat difficulty ordering if
+    the DAG cannot be repaired, and a clean end-of-session if the model cannot
+    produce anything parseable at all.
+    """
+    emit(NodeEnterEvent(node="architect"))
+
+    topic = state.get("topic", "")
+    curriculum_id = state.get("curriculum_id")
+    if curriculum_id is None:
+        return {
+            **_degrade("architect", AloError("no curriculum row to fill", topic=topic)),
+            "end_reason": "plan_exhausted",
+        }
+
+    with tracing.trace_span("architect", input={"topic": topic}):
+        try:
+            async with session_scope() as session:
+                result = await build_curriculum(
+                    session, curriculum_id=curriculum_id, raw_topic=topic
+                )
+        except Exception as exc:
+            # Nothing to teach from. End the session with the reason surfaced
+            # rather than leaving the learner at a spinner (ADR-011).
+            return {
+                **_degrade("architect", exc),
+                "curriculum_status": "degraded",
+                "end_reason": "plan_exhausted",
+            }
+
+    emit(
+        CurriculumEvent(
+            curriculum_id=curriculum_id,
+            topic=topic,
+            status=result.status,
+            concept_count=result.concept_count,
+            cached=result.cached,
+            grounded=result.grounded,
+            sources_retrieved=result.sources_retrieved,
+            dag_repairs=result.dag_repairs,
+            degraded_reason=result.degraded_reason,
+        )
+    )
+    if result.status == "degraded":
+        # Loud, not silent (ADR-011). The learner is told the curriculum is
+        # weaker than it should be, and why.
+        emit(
+            DegradedEvent(
+                node="architect",
+                code="curriculum_degraded",
+                message=result.degraded_reason or "curriculum was generated without sources",
+            )
+        )
+
+    logger.info(
+        "curriculum ready",
+        topic=topic,
+        status=result.status,
+        concepts=result.concept_count,
+        grounded=result.grounded,
+        dag_repairs=result.dag_repairs,
+        first_pass_valid=result.first_pass_valid,
+        cached=result.cached,
+    )
+
+    if result.concept_count == 0:
+        return {
+            **_degrade("architect", AloError("curriculum has no concepts", topic=topic)),
+            "curriculum_status": "degraded",
+            "end_reason": "plan_exhausted",
+        }
+
+    return {"curriculum_status": result.status, "curriculum_id": curriculum_id}
+
+
+# ---------------------------------------------------------------------------
+# Diagnostic probing (ARCHITECTURE.md section 2.2)
+# ---------------------------------------------------------------------------
+
+
+async def diagnose_node(state: TutorState) -> dict[str, Any]:
+    """Choose the next probe, or finish the baseline and write it through.
+
+    Selection and propagation are deterministic graph arithmetic; only the
+    question itself comes from a model. Ending is decided here so that
+    ``route_after_diagnose`` stays a pure function of state.
+    """
+    emit(NodeEnterEvent(node="diagnose"))
+
+    settings = get_settings()
+    curriculum_id = state.get("curriculum_id")
+    if curriculum_id is None:
+        return {"diagnostic_complete": True, "pending_probe": None}
+
+    try:
+        nodes = await _load_diagnostic_graph(curriculum_id)
+    except Exception as exc:
+        # A failed diagnostic is not a failed session: everything starts at
+        # zero and the Planner teaches from the beginning.
+        return {**_degrade("diagnose", exc), "diagnostic_complete": True, "pending_probe": None}
+
+    if not nodes:
+        return {"diagnostic_complete": True, "pending_probe": None}
+
+    diagnostic = _diagnostic_state(state)
+    probe_count = state.get("probe_count", 0)
+    budget_spent = probe_count >= settings.diagnostic_probe_budget
+
+    candidate = None if budget_spent else select_probe(nodes, diagnostic)
+
+    if candidate is None:
+        return await _finish_diagnostic(state, nodes, diagnostic, probe_count)
+
+    with tracing.trace_span("diagnose", input={"concept": candidate.slug, "probe": probe_count}):
+        try:
+            # No retrieval: a probe measures what the learner already knows, and
+            # writing it from the documentation produces a reading-comprehension
+            # question instead of a diagnostic one.
+            concept = await load_concept_context(
+                candidate.concept_id, state.get("topic", ""), retrieve=False
+            )
+            item = await Diagnostician().write_probe(concept, difficulty=candidate.difficulty)
+        except Exception as exc:
+            logger.warning(
+                "probe generation failed; ending the diagnostic early",
+                concept=candidate.slug,
+                error=str(exc),
+            )
+            degraded = _degrade("diagnose", exc)
+            finished = await _finish_diagnostic(state, nodes, diagnostic, probe_count)
+            return {**degraded, **finished}
+
+    return {
+        "pending_probe": item,
+        "probe_concept_id": candidate.concept_id,
+        "probe_concept_slug": candidate.slug,
+    }
+
+
+async def _finish_diagnostic(
+    state: TutorState,
+    nodes: dict[str, Any],
+    diagnostic: DiagnosticState,
+    probe_count: int,
+) -> dict[str, Any]:
+    """Fill in every unprobed concept and write the baseline through.
+
+    The estimates are persisted to the ``mastery`` table, not just left in the
+    checkpoint: ADR-012 makes the application tables the system of record, and
+    a baseline that vanished when the thread was pruned would be worthless.
+    """
+    estimates = finalize(nodes, diagnostic)
+    inferred = sum(
+        1 for slug, score in estimates.items() if slug not in diagnostic.probed and score > 0.0
+    )
+
+    try:
+        async with session_scope() as session:
+            for slug, score in estimates.items():
+                node = nodes[slug]
+                row = await session.get(Mastery, (state["enrollment_id"], node.concept_id))
+                if row is None:
+                    session.add(
+                        Mastery(
+                            enrollment_id=state["enrollment_id"],
+                            concept_id=node.concept_id,
+                            score=score,
+                            attempt_count=1 if slug in diagnostic.probed else 0,
+                            correct_count=0,
+                            streak=0,
+                        )
+                    )
+                elif score > row.score:
+                    # Never lower an existing measurement with an inference.
+                    row.score = score
+    except Exception as exc:
+        log_exception(logger, exc, "could not persist the diagnostic baseline")
+
+    emit(
+        DiagnosticEvent(
+            probes_used=probe_count,
+            probed_slugs=list(diagnostic.probed),
+            inferred_count=inferred,
+            mastery=estimates,
+            skipped=probe_count == 0,
+        )
+    )
+    logger.info(
+        "diagnostic complete",
+        probes=probe_count,
+        concepts=len(estimates),
+        inferred=inferred,
+        probed=diagnostic.probed,
+    )
+
+    return {
+        "diagnostic_complete": True,
+        "pending_probe": None,
+        "probe_concept_id": None,
+        "probe_concept_slug": None,
+        "diagnostic_estimates": estimates,
+        "mastery": estimates,
+    }
+
+
+def await_probe_node(state: TutorState) -> dict[str, Any]:
+    """Suspend until the learner answers a diagnostic probe.
+
+    Side-effect free and synchronous, exactly like ``await_learner`` and for
+    the same reason (ADR-026): on resume LangGraph replays this node from its
+    first line, and anything expensive here would be paid again per reconnect.
+    """
+    item = state.get("pending_probe")
+    if item is None:
+        return {}
+
+    concept_id = state.get("probe_concept_id")
+    payload = InterruptEvent(
+        question=item.prompt,
+        concept_id=concept_id if concept_id else uuid.UUID(int=0),
+        kind=item.kind,
+        difficulty=item.difficulty,
+        purpose="diagnostic",
+        concept_title=state.get("probe_concept_slug") or "",
+    ).model_dump(mode="json")
+
+    answer = interrupt(payload)
+    return {"last_learner_input": str(answer) if answer is not None else ""}
+
+
+async def score_probe_node(state: TutorState) -> dict[str, Any]:
+    """Grade one probe and propagate the result across the DAG."""
+    emit(NodeEnterEvent(node="score_probe"))
+
+    item = state.get("pending_probe")
+    slug = state.get("probe_concept_slug")
+    concept_id = state.get("probe_concept_id")
+    probe_count = state.get("probe_count", 0) + 1
+
+    if item is None or slug is None or concept_id is None:
+        return {"pending_probe": None, "probe_count": probe_count}
+
+    curriculum_id = state.get("curriculum_id")
+    diagnostic = _diagnostic_state(state)
+
+    with tracing.trace_span("score_probe", input={"concept": slug}):
+        try:
+            nodes = await _load_diagnostic_graph(curriculum_id) if curriculum_id else {}
+            concept = await load_concept_context(concept_id, state.get("topic", ""), retrieve=False)
+            grade = await Diagnostician().grade_probe(
+                item, state.get("last_learner_input") or "", concept=concept
+            )
+            score = grade.score
+        except Exception as exc:
+            # An ungradeable probe is not evidence of anything, but it must not
+            # stall the loop either -- record nothing, count the probe, move on.
+            logger.warning(
+                "probe grading failed; skipping this probe", concept=slug, error=str(exc)
+            )
+            return {
+                **_degrade("score_probe", exc),
+                "pending_probe": None,
+                "probe_concept_id": None,
+                "probe_concept_slug": None,
+                "probe_count": probe_count,
+                "diagnostic_estimates": {**diagnostic.estimates, slug: 0.0},
+                "diagnostic_probed": [*diagnostic.probed, slug],
+                "diagnostic_last_slug": slug,
+                "diagnostic_last_correct": False,
+            }
+
+    if slug in nodes:
+        propagate(nodes, diagnostic, slug=slug, score=score)
+    else:  # pragma: no cover -- the graph changed under us
+        diagnostic.estimates[slug] = score
+        diagnostic.probed.append(slug)
+        diagnostic.last_slug = slug
+        diagnostic.last_correct = score >= MASTERY_THRESHOLD
+
+    logger.info(
+        "probe scored",
+        concept=slug,
+        score=score,
+        confidence=grade.confidence,
+        probe=probe_count,
+        covered=len(diagnostic.estimates),
+    )
+
+    return {
+        "pending_probe": None,
+        "probe_concept_id": None,
+        "probe_concept_slug": None,
+        "probe_count": probe_count,
+        "last_learner_input": None,
+        "diagnostic_estimates": dict(diagnostic.estimates),
+        "diagnostic_probed": list(diagnostic.probed),
+        "diagnostic_last_slug": diagnostic.last_slug,
+        "diagnostic_last_correct": diagnostic.last_correct,
+    }
 
 
 async def plan_node(state: TutorState) -> dict[str, Any]:
@@ -475,6 +969,43 @@ async def track_node(state: TutorState) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def route_entry(state: TutorState) -> str:
+    """The three-way entry branch of ARCHITECTURE.md section 3.
+
+    Pure function of state -- ``entry_node`` already did the reading -- so the
+    branch can be tested without a database or a model.
+    """
+    if state.get("end_reason"):
+        return "end"
+    if state.get("curriculum_status") == "pending":
+        return "architect"
+    if not state.get("diagnostic_complete") and get_settings().diagnostic_enabled:
+        return "diagnose"
+    return "plan"
+
+
+def route_after_architect(state: TutorState) -> str:
+    """Diagnose a freshly built curriculum unless something already failed."""
+    if state.get("end_reason"):
+        return "end"
+    if not state.get("diagnostic_complete") and get_settings().diagnostic_enabled:
+        return "diagnose"
+    return "plan"
+
+
+def route_after_diagnose(state: TutorState) -> str:
+    """Ask the probe that was just written, or start teaching.
+
+    ``diagnose`` decides whether probing continues by either producing a
+    ``pending_probe`` or not, so this only has to read the outcome.
+    """
+    if state.get("end_reason"):
+        return "end"
+    if state.get("pending_probe") is not None:
+        return "await_probe"
+    return "plan"
+
+
 def route_after_plan(state: TutorState) -> str:
     """Teach what was planned, or end if the frontier is empty."""
     if state.get("end_reason"):
@@ -521,11 +1052,19 @@ async def _persist_item(concept_id: uuid.UUID, spec: Any) -> uuid.UUID:
 
 __all__ = [
     "PlanItem",
+    "architect_node",
     "assess_node",
     "await_learner_node",
+    "await_probe_node",
+    "diagnose_node",
+    "entry_node",
     "plan_node",
+    "route_after_architect",
+    "route_after_diagnose",
     "route_after_plan",
+    "route_entry",
     "route_next",
+    "score_probe_node",
     "teach_node",
     "track_node",
 ]

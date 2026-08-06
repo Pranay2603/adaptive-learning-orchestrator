@@ -79,16 +79,27 @@ async def _load_context(session_id: uuid.UUID) -> dict[str, Any] | None:
             )
         ).all()
 
+        # A curriculum row exists from the moment the session is created, but it
+        # is 'pending' until the Architect fills it in. Reporting 'pending'
+        # rather than an empty graph is what tells the entry router to build it.
+        populated = await db.scalar(
+            select(Concept.id).where(Concept.curriculum_id == enrollment.curriculum_id).limit(1)
+        )
+        status = (curriculum.status if curriculum else "pending") if populated else "pending"
+
         return {
             "learner_id": record.learner_id,
             "session_id": record.id,
             "enrollment_id": enrollment.id,
             "thread_id": record.thread_id,
             "curriculum_id": enrollment.curriculum_id,
-            "curriculum_status": curriculum.status if curriculum else "pending",
+            "curriculum_status": status,
             "topic": topic.raw_label if topic else "",
             "difficulty_level": enrollment.difficulty_level,
             "mastery": {slug: score for slug, score in rows},
+            # No mastery row means nobody has measured this learner on this
+            # curriculum yet, so the Diagnostician runs before teaching.
+            "diagnostic_complete": bool(rows),
         }
 
 
@@ -213,6 +224,7 @@ async def _run(
             curriculum_status=context["curriculum_status"],
             difficulty_level=context["difficulty_level"],
             mastery=context["mastery"],
+            diagnostic_complete=context["diagnostic_complete"],
         )
     )
 

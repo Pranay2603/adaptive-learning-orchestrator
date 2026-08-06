@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.curriculum import SEED_TOPIC_LABEL, ensure_seed_curriculum
+from app.agents.architect import ensure_curriculum, normalize_topic
 from app.core.exceptions import SessionNotFoundError
 from app.core.logging import get_logger
 from app.db.models import Concept, Curriculum, Enrollment, Learner, Mastery, Session, Topic
@@ -29,6 +29,10 @@ logger = get_logger(__name__)
 #: Placeholder identity used until JWT auth lands in M6.
 DEV_LEARNER_EMAIL = "learner@localhost"
 DEV_LEARNER_NAME = "Local Learner"
+
+#: Used when a caller supplies no topic. Only a default -- any topic is legal
+#: (ADR-002), and this one exists so the demo scripts have something to name.
+DEFAULT_TOPIC = "Python closures"
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,20 +119,28 @@ async def start_session(
     session: AsyncSession,
     *,
     learner_email: str | None = None,
+    topic: str | None = None,
     resume: bool = True,
 ) -> StartedSession:
-    """Start a tutoring session, resuming a suspended one when there is one.
+    """Start a tutoring session on any topic, resuming a suspended one if there is one.
 
-    Stage 1 always uses the seeded curriculum -- there is no Curriculum
-    Architect until Stage 2 (ADR-003), so an arbitrary topic has nothing to
-    generate from.
+    The curriculum row is created here as ``pending`` when the topic is new
+    (ADR-002/ADR-003). It is deliberately **not** generated here: generation
+    takes tens of seconds on the free tier, and doing it inside this request
+    would mean a blocked POST with nothing to show for it. The ``architect``
+    graph node fills it in once the learner is attached to the WebSocket and
+    can watch it happen.
+
+    Resumption is scoped to the enrollment, so a learner with three topics in
+    flight (ADR-017) resumes the one they asked for rather than the most recent.
     """
     learner = await ensure_learner(session, learner_email)
-    curriculum = await ensure_seed_curriculum(session)
+    raw_topic = (topic or DEFAULT_TOPIC).strip() or DEFAULT_TOPIC
+    curriculum = await ensure_curriculum(session, raw_topic)
     enrollment = await ensure_enrollment(session, learner=learner, curriculum=curriculum)
 
-    topic = await session.get(Topic, curriculum.topic_id)
-    topic_label = topic.raw_label if topic else SEED_TOPIC_LABEL
+    topic_row = await session.get(Topic, curriculum.topic_id)
+    topic_label = topic_row.raw_label if topic_row else raw_topic
 
     existing: Session | None = None
     if resume:
@@ -179,7 +191,13 @@ async def start_session(
     session.add(record)
     await session.flush()
 
-    logger.info("session created", session_id=str(record.id), thread_id=record.thread_id)
+    logger.info(
+        "session created",
+        session_id=str(record.id),
+        thread_id=record.thread_id,
+        topic=normalize_topic(raw_topic),
+        curriculum_status=curriculum.status,
+    )
     return StartedSession(
         session_id=record.id,
         thread_id=record.thread_id,

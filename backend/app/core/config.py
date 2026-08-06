@@ -93,17 +93,58 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 2048
     llm_temperature: float = 0.3
 
-    # ---- Embeddings (used from Stage 2) ----
+    # ---- Embeddings ----
+    #: '' or 'hashing' selects the deterministic offline provider; 'openai'
+    #: selects any OpenAI-compatible /embeddings endpoint (see ADR-029).
     embedding_provider: str = ""
     embedding_model: str = ""
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    #: Must equal ``app.db.models.curriculum.EMBEDDING_DIM``. A pgvector column
+    #: has a fixed width, so changing this is a migration plus a re-embed of
+    #: every stored chunk -- validated at startup rather than discovered on the
+    #: first INSERT.
     embedding_dim: int = 768
+    embedding_batch_size: int = 32
 
-    # ---- MCP (used from Stage 2) ----
+    # ---- MCP ----
+    mcp_enabled: bool = True
     mcp_server_url: str = "http://localhost:8090/mcp"
     mcp_server_port: int = 8090
     mcp_request_timeout_seconds: float = 30.0
+    #: How long a caller waits for a session before giving up and degrading.
+    #: Short on purpose: the Architect must not stall a session for 30s to
+    #: discover something it will handle by generating ungrounded anyway.
+    mcp_connect_timeout_seconds: float = 5.0
+    mcp_reconnect_backoff_seconds: float = 2.0
+    mcp_reconnect_max_backoff_seconds: float = 60.0
     mcp_allowed_domains: str = "docs.python.org,developer.mozilla.org,react.dev,postgresql.org"
     search_api_key: str = ""
+
+    # ---- Curriculum generation ----
+    #: Bounds the DAG validator enforces. A 3-node graph is not a curriculum
+    #: and a 400-node graph is a model that lost the plot; both are rejected
+    #: with a repair prompt saying which (ARCHITECTURE.md section 2.1).
+    curriculum_min_concepts: int = 6
+    curriculum_max_concepts: int = 30
+    #: How many pages the Architect retrieves before generating.
+    architect_max_sources: int = 6
+    #: Characters of each retrieved page placed in the generation prompt.
+    architect_max_source_chars: int = 6000
+    #: Chunks stored per (concept, cited page). Caps concept_sources growth.
+    architect_max_chunks_per_concept: int = 4
+
+    # ---- Retrieval ----
+    chunk_size_chars: int = 1200
+    chunk_overlap_chars: int = 150
+    #: Chunks the Tutor pulls into a lesson prompt.
+    retrieval_top_k: int = 4
+
+    # ---- Diagnostic probing ----
+    diagnostic_enabled: bool = True
+    #: Hard cap on probes before teaching starts. Adaptive probing stops early
+    #: when the graph is covered; this stops it late no matter what.
+    diagnostic_probe_budget: int = 4
 
     # ---- Observability ----
     langfuse_host: str = "http://localhost:3001"
@@ -169,6 +210,31 @@ class Settings(BaseSettings):
                 "DATABASE_URL must name an async driver, e.g. "
                 "postgresql+psycopg://... (got a bare postgresql:// DSN)"
             )
+        return value
+
+    @field_validator("embedding_dim")
+    @classmethod
+    def _validate_embedding_dim(cls, value: int) -> int:
+        """A pgvector column's width is fixed at migration time.
+
+        Catching a mismatch here turns "every INSERT into concept_sources
+        fails" into a startup error naming the actual problem.
+        """
+        from app.db.models.curriculum import EMBEDDING_DIM
+
+        if value != EMBEDDING_DIM:
+            raise ValueError(
+                f"EMBEDDING_DIM={value} does not match the concept_sources vector "
+                f"column ({EMBEDDING_DIM}). Changing it requires an Alembic migration "
+                "and re-embedding every stored chunk."
+            )
+        return value
+
+    @field_validator("curriculum_max_concepts")
+    @classmethod
+    def _validate_concept_bounds(cls, value: int) -> int:
+        if value < 2:
+            raise ValueError("CURRICULUM_MAX_CONCEPTS must leave room for a graph")
         return value
 
     @field_validator("checkpoint_db_url")

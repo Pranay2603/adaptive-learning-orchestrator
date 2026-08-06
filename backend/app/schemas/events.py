@@ -55,6 +55,53 @@ class NodeEnterEvent(EventBase):
     node: str
 
 
+class CurriculumEvent(EventBase):
+    """The Curriculum Architect finished, or a cached graph was reused.
+
+    ``status='degraded'`` is the ADR-011 banner: it means the graph was built
+    without sources, or by the flat difficulty-ordering fallback after repair
+    attempts were exhausted. ``degraded_reason`` says which. The learner is told
+    rather than quietly taught from a worse curriculum.
+    """
+
+    type: Literal["curriculum"] = "curriculum"
+    curriculum_id: uuid.UUID
+    topic: str
+    status: Literal["grounded", "degraded", "pending"]
+    concept_count: int = 0
+    #: True when the stored graph was reused instead of regenerated (ADR-003).
+    cached: bool = False
+    grounded: bool = False
+    sources_retrieved: int = 0
+    dag_repairs: int = 0
+    degraded_reason: str = ""
+
+
+class ArchitectProgressEvent(EventBase):
+    """Progress while a new topic is being built.
+
+    Generation takes tens of seconds on the free tier, and the learner is
+    already connected. Silence for that long reads as a hang.
+    """
+
+    type: Literal["architect_progress"] = "architect_progress"
+    phase: Literal["retrieving", "generating", "validating", "repairing", "persisting"]
+    detail: str = ""
+
+
+class DiagnosticEvent(EventBase):
+    """The baseline is established (ARCHITECTURE.md section 2.2)."""
+
+    type: Literal["diagnostic"] = "diagnostic"
+    probes_used: int = 0
+    probed_slugs: list[str] = Field(default_factory=list)
+    #: Concepts whose estimate came from prerequisite inference rather than an
+    #: answer. The number that justifies having a prerequisite graph at all.
+    inferred_count: int = 0
+    mastery: dict[str, float] = Field(default_factory=dict)
+    skipped: bool = False
+
+
 class ConceptStartedEvent(EventBase):
     type: Literal["concept_started"] = "concept_started"
     concept_id: uuid.UUID
@@ -94,6 +141,11 @@ class InterruptEvent(EventBase):
     concept_id: uuid.UUID
     kind: Literal["conceptual", "code"] = "conceptual"
     difficulty: int = 3
+    #: Which loop is waiting. A diagnostic probe is not graded against a rubric
+    #: and does not count toward mastery the same way, and the UI should not
+    #: present it as an exam question the learner has just been taught for.
+    purpose: Literal["assessment", "diagnostic"] = "assessment"
+    concept_title: str = ""
 
 
 class AssessmentEvent(EventBase):
@@ -149,6 +201,9 @@ class SessionEndEvent(EventBase):
 ServerEvent = Annotated[
     SessionStartedEvent
     | NodeEnterEvent
+    | CurriculumEvent
+    | ArchitectProgressEvent
+    | DiagnosticEvent
     | ConceptStartedEvent
     | TokenEvent
     | TutorDoneEvent
