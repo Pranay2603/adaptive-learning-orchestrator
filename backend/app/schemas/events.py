@@ -1,0 +1,209 @@
+"""WebSocket protocol.
+
+Every frame in both directions is a JSON object with a ``type`` discriminator
+(ADR-025). The tutoring channel carries far more than tokens -- interrupt
+prompts, grades, mastery deltas, degradation banners, session lifecycle -- and
+a raw token stream cannot express any of it without a parallel REST poll.
+
+These models are the source of truth for the TypeScript discriminated union
+generated in M5b. Adding a variant means adding it here, not in the frontend.
+
+Naming convention: ``ServerEvent`` goes backend -> client, ``ClientEvent`` goes
+client -> backend.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Field
+
+from app.schemas.agents import MisconceptionReport, TeachingMode
+
+
+class EventBase(BaseModel):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Server -> client
+# ---------------------------------------------------------------------------
+
+
+class SessionStartedEvent(EventBase):
+    type: Literal["session_started"] = "session_started"
+    session_id: uuid.UUID
+    thread_id: str
+    topic: str
+    #: True when the graph picked up an existing checkpoint rather than
+    #: starting fresh. The whole product claim rests on this being visible.
+    resumed: bool = False
+    #: The node the thread was suspended at, when resuming.
+    resumed_at_node: str | None = None
+    curriculum_status: Literal["grounded", "degraded", "pending"] = "pending"
+
+
+class NodeEnterEvent(EventBase):
+    """Emitted as each graph node begins.
+
+    Primarily an observability and UI-affordance signal: it is what lets the
+    frontend show which agent is currently working.
+    """
+
+    type: Literal["node_enter"] = "node_enter"
+    node: str
+
+
+class ConceptStartedEvent(EventBase):
+    type: Literal["concept_started"] = "concept_started"
+    concept_id: uuid.UUID
+    concept_slug: str
+    concept_title: str
+    mode: TeachingMode
+    difficulty: int
+    source: str = "frontier"
+    reason: str = ""
+
+
+class TokenEvent(EventBase):
+    """One chunk of streamed tutor prose."""
+
+    type: Literal["token"] = "token"
+    text: str
+
+
+class TutorDoneEvent(EventBase):
+    type: Literal["tutor_done"] = "tutor_done"
+    concept_id: uuid.UUID
+    #: The assembled lesson, so a client that connected late or dropped a frame
+    #: can render the whole thing without replaying tokens.
+    text: str
+
+
+class InterruptEvent(EventBase):
+    """The graph has suspended and is waiting for an answer.
+
+    Once this is sent the checkpoint is durable: the socket may close, the
+    process may be killed, and the session resumes here.
+    """
+
+    type: Literal["interrupt"] = "interrupt"
+    question: str
+    item_id: uuid.UUID | None = None
+    concept_id: uuid.UUID
+    kind: Literal["conceptual", "code"] = "conceptual"
+    difficulty: int = 3
+
+
+class AssessmentEvent(EventBase):
+    type: Literal["assessment"] = "assessment"
+    concept_id: uuid.UUID
+    score: float
+    is_correct: bool
+    feedback: str
+    grading_method: str = "rubric"
+    misconception: MisconceptionReport | None = None
+
+
+class MasteryEvent(EventBase):
+    type: Literal["mastery"] = "mastery"
+    concept_id: uuid.UUID
+    concept_slug: str
+    previous: float
+    current: float
+    streak: int
+    is_blocked: bool = False
+
+
+class DegradedEvent(EventBase):
+    """A node degraded but the session continues (ADR-011).
+
+    Surfaced rather than logged quietly, because silent degradation is worse
+    than loud degradation.
+    """
+
+    type: Literal["degraded"] = "degraded"
+    node: str
+    code: str
+    message: str
+
+
+class ErrorEvent(EventBase):
+    """Terminal for this turn. ``recoverable`` says whether the client may
+    retry on the same thread."""
+
+    type: Literal["error"] = "error"
+    code: str
+    message: str
+    recoverable: bool = True
+
+
+class SessionEndEvent(EventBase):
+    type: Literal["session_end"] = "session_end"
+    reason: Literal["completed", "turn_budget", "plan_exhausted", "client_closed"]
+    turn_count: int = 0
+    summary: str | None = None
+
+
+ServerEvent = Annotated[
+    SessionStartedEvent
+    | NodeEnterEvent
+    | ConceptStartedEvent
+    | TokenEvent
+    | TutorDoneEvent
+    | InterruptEvent
+    | AssessmentEvent
+    | MasteryEvent
+    | DegradedEvent
+    | ErrorEvent
+    | SessionEndEvent,
+    Field(discriminator="type"),
+]
+
+
+# ---------------------------------------------------------------------------
+# Client -> server
+# ---------------------------------------------------------------------------
+
+
+class StartCommand(EventBase):
+    """Begin, or resume, the session bound to this socket."""
+
+    type: Literal["start"] = "start"
+
+
+class AnswerCommand(EventBase):
+    """The learner's reply to the outstanding interrupt."""
+
+    type: Literal["answer"] = "answer"
+    text: str = Field(min_length=1, max_length=20_000)
+
+
+class PingCommand(EventBase):
+    type: Literal["ping"] = "ping"
+
+
+class EndCommand(EventBase):
+    type: Literal["end"] = "end"
+
+
+ClientEvent = Annotated[
+    StartCommand | AnswerCommand | PingCommand | EndCommand,
+    Field(discriminator="type"),
+]
+
+
+class ClientEnvelope(BaseModel):
+    """Parse wrapper for inbound frames.
+
+    Pydantic needs a model to attach the discriminated union to; validating
+    ``ClientEnvelope`` gives a precise error for an unknown ``type`` instead of
+    a bare KeyError somewhere in the handler.
+    """
+
+    event: ClientEvent
+
+
+def parse_client_event(payload: dict[str, object]) -> ClientEvent:
+    return ClientEnvelope.model_validate({"event": payload}).event
