@@ -1,0 +1,61 @@
+# Normalize line endings. Without this, the frontend landing in M5b drags a
+# CRLF/LF churn diff through every file it touches on Windows.
+
+# Default: normalize to LF in the repo, check out native on Windows.
+* text=auto
+
+# Force LF for anything that runs inside a Linux container or a shell.
+*.sh            text eol=lf
+*.bash          text eol=lf
+Dockerfile      text eol=lf
+*.Dockerfile    text eol=lf
+.dockerignore   text eol=lf
+*.sql           text eol=lf
+
+# Source and config: LF everywhere, no exceptions.
+*.py            text eol=lf
+*.pyi           text eol=lf
+*.toml          text eol=lf
+*.cfg           text eol=lf
+*.ini           text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.json          text eol=lf
+*.md            text eol=lf
+*.env           text eol=lf
+*.example       text eol=lf
+
+*.ts            text eol=lf
+*.tsx           text eol=lf
+*.js            text eol=lf
+*.jsx           text eol=lf
+*.mjs           text eol=lf
+*.cjs           text eol=lf
+*.css           text eol=lf
+*.scss          text eol=lf
+*.html          text eol=lf
+
+# Windows-only scripts keep CRLF.
+*.bat           text eol=crlf
+*.cmd           text eol=crlf
+*.ps1           text eol=crlf
+
+# Lockfiles are generated: keep them out of diffs and out of merge conflicts.
+uv.lock         text eol=lf -diff linguist-generated=true
+package-lock.json text eol=lf -diff linguist-generated=true
+
+# Binary assets: never touch.
+*.png           binary
+*.jpg           binary
+*.jpeg          binary
+*.gif           binary
+*.ico           binary
+*.webp          binary
+*.woff          binary
+*.woff2         binary
+*.ttf           binary
+*.otf           binary
+*.pdf           binary
+*.mp4           binary
+*.gz            binary
+*.zip           binary
