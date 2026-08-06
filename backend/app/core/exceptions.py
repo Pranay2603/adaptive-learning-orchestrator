@@ -103,6 +103,17 @@ class ModelTimeoutError(LLMError):
     code = "model_timeout"
 
 
+class EmbeddingError(LLMError):
+    """An embedding could not be produced.
+
+    Degradable: a chunk stored without a vector is invisible to retrieval but
+    still a valid citation, and the Tutor falls back to teaching from the
+    concept's own summary. Losing retrieval is not losing the session.
+    """
+
+    code = "embedding_failed"
+
+
 class StructuredOutputError(LLMError):
     """The model could not be coaxed into the required schema.
 
@@ -210,6 +221,19 @@ class DagValidationError(CurriculumError):
         self.violations = violations
 
 
+class CurriculumGenerationError(CurriculumError):
+    """The Architect could not produce a curriculum at all.
+
+    Reached only when the model failed to emit parseable output across every
+    repair attempt and both routes -- there is no partial graph left to salvage
+    with the flat fallback. Degradable, because the graph turns it into a
+    session that ends with an explanation rather than a stack trace.
+    """
+
+    code = "curriculum_generation_failed"
+    degradable = True
+
+
 class CurriculumNotFoundError(CurriculumError):
     code = "curriculum_not_found"
     http_status = 404
@@ -272,6 +296,17 @@ class McpUnavailableError(McpError):
     """
 
     code = "mcp_unavailable"
+
+
+class McpToolError(McpError):
+    """A tool ran and reported failure, as opposed to the server being down.
+
+    Distinct from :class:`McpUnavailableError` because the responses differ: an
+    unreachable server means degrade the whole curriculum to ungrounded, while
+    one failing tool means skip that source and carry on.
+    """
+
+    code = "mcp_tool_failed"
 
 
 class DomainNotAllowedError(McpError):

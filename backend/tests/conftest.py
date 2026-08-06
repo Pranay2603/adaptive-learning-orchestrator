@@ -8,10 +8,17 @@ avoided Postgres would not be testing what this stage claims.
 
 The LLM is stubbed via the ``stub`` provider, so the router, the repair loop
 and the graph are all real code and only the network is replaced.
+
+MCP is **disabled by default** here. Leaving it on would have every test spend
+MCP_CONNECT_TIMEOUT_SECONDS discovering that no curriculum-content server is
+running, and then retry on a backoff for the rest of the run. Tests that care
+about MCP install their own in-memory server -- see ``tests/test_mcp_client.py``
+-- which is a better test anyway, because it exercises the real protocol.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -67,6 +74,9 @@ def test_database() -> Iterator[None]:
     os.environ["APP_ENV"] = "local"
     os.environ["LANGFUSE_ENABLED"] = "false"
     os.environ["LOG_LEVEL"] = "WARNING"
+    # See the module docstring. Tests that want MCP install their own.
+    os.environ["MCP_ENABLED"] = "false"
+    os.environ["EMBEDDING_PROVIDER"] = "hashing"
     # Every node routed at the stub provider: real router, real repair loop,
     # no network.
     for node in (
@@ -167,3 +177,190 @@ async def clean_db() -> AsyncIterator[None]:
 @pytest.fixture
 def thread_id() -> str:
     return f"test-{uuid.uuid4()}"
+
+
+@pytest.fixture
+def settings_env(monkeypatch):
+    """Override settings by environment, clearing the cache around the test."""
+    from app.core.config import get_settings
+
+    def apply(**values: object) -> None:
+        for key, value in values.items():
+            monkeypatch.setenv(key.upper(), str(value))
+        get_settings.cache_clear()
+
+    yield apply
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def no_diagnostic(settings_env):
+    """Skip diagnostic probing.
+
+    Used by tests about the teach/assess/track loop, so they are not also
+    testing the diagnostic. The diagnostic has its own tests.
+    """
+    settings_env(diagnostic_enabled="false")
+
+
+# ---------------------------------------------------------------------------
+# Scripting the agents
+# ---------------------------------------------------------------------------
+
+#: A valid six-concept DAG, used wherever a test needs the Architect to have
+#: succeeded. Two branches off one entry concept, so it exercises a real graph
+#: rather than a chain: the Planner's ordering and the Diagnostician's
+#: prerequisite inference both become trivial on a straight line.
+#:
+#:     function-basics ─┬─► variable-scope ─► closures ─► decorators
+#:                      └─► generators ─────► context-managers
+STUB_CURRICULUM = {
+    "topic": "Python closures",
+    "rationale": "Scope before closures; closures before decorators.",
+    "concepts": [
+        {
+            "slug": "function-basics",
+            "title": "Defining and Calling Functions",
+            "summary": "How def binds arguments to parameters and returns a value.",
+            "objectives": ["Define a function", "Predict what a call evaluates to"],
+            "difficulty": 1,
+            "prerequisite_slugs": [],
+            "source_citations": [
+                {"url": "https://docs.python.org/3/tutorial/index.html", "title": "Tutorial"}
+            ],
+        },
+        {
+            "slug": "variable-scope",
+            "title": "Variable Scope and the LEGB Rule",
+            "summary": "How Python resolves a name through Local, Enclosing, Global, Builtin.",
+            "objectives": ["Resolve a name using LEGB"],
+            "difficulty": 2,
+            "prerequisite_slugs": ["function-basics"],
+            "source_citations": [
+                {"url": "https://docs.python.org/3/tutorial/index.html", "title": "Tutorial"}
+            ],
+        },
+        {
+            "slug": "generators",
+            "title": "Generators and Lazy Evaluation",
+            "summary": "How yield suspends a function and resumes it later.",
+            "objectives": ["Explain what yield does to a call"],
+            "difficulty": 3,
+            "prerequisite_slugs": ["function-basics"],
+            "source_citations": [],
+        },
+        {
+            "slug": "closures",
+            "title": "Closures and Captured Variables",
+            "summary": "How a nested function keeps access to its enclosing scope.",
+            "objectives": ["Explain what a closure captures, and when"],
+            "difficulty": 3,
+            "prerequisite_slugs": ["variable-scope"],
+            "source_citations": [
+                {"url": "https://docs.python.org/3/tutorial/index.html", "title": "Tutorial"}
+            ],
+        },
+        {
+            "slug": "context-managers",
+            "title": "Context Managers",
+            "summary": "How with guarantees setup and teardown around a block.",
+            "objectives": ["Write a context manager"],
+            "difficulty": 4,
+            "prerequisite_slugs": ["generators"],
+            "source_citations": [],
+        },
+        {
+            "slug": "decorators",
+            "title": "Decorators",
+            "summary": "How a decorator wraps a function using a closure.",
+            "objectives": ["Write a decorator that preserves the signature"],
+            "difficulty": 4,
+            "prerequisite_slugs": ["closures"],
+            "source_citations": [],
+        },
+    ],
+}
+
+#: The topological order the validator assigns to STUB_CURRICULUM.
+STUB_ORDER = [
+    "function-basics",
+    "variable-scope",
+    "generators",
+    "closures",
+    "context-managers",
+    "decorators",
+]
+
+STUB_LESSON = "A closure keeps a reference to the scope it was defined in."
+
+
+def script_agents(
+    router,
+    *,
+    correct: bool = True,
+    curriculum: dict | None = None,
+    diagnostic_score: float = 0.0,
+) -> None:
+    """Wire the stub provider to behave like every agent at once.
+
+    Dispatches on text unique to each agent's system prompt, so the *real*
+    prompts, the real router and the real repair loop all run -- a wiring
+    mistake still fails the test, which is the whole point of ADR-022.
+    """
+    score = 1.0 if correct else 0.1
+
+    def respond(request):
+        prompt = request.prompt
+
+        if "curriculum architect" in prompt:
+            return json.dumps(curriculum if curriculum is not None else STUB_CURRICULUM)
+
+        if "diagnostic questions" in prompt:
+            return json.dumps(
+                {
+                    "question": "What does a closure capture, and when?",
+                    "reference_answer": "The enclosing scope, by reference, at call time.",
+                }
+            )
+
+        if "already knows a concept" in prompt:
+            return json.dumps(
+                {
+                    "score": diagnostic_score,
+                    "confidence": 0.8,
+                    "rationale": "Baseline probe.",
+                }
+            )
+
+        if "assessment questions" in prompt:
+            return json.dumps(
+                {
+                    "prompt": "What does a closure capture?",
+                    "kind": "conceptual",
+                    "difficulty": 3,
+                    "criteria": [
+                        {"name": "accuracy", "description": "names the variable", "weight": 1.0}
+                    ],
+                    "reference_answer": "The enclosing scope's variables, by reference.",
+                }
+            )
+
+        if "grade a learner" in prompt:
+            return json.dumps(
+                {
+                    "score": score,
+                    "is_correct": correct,
+                    "feedback": "Good." if correct else "Not quite.",
+                    "misconception": None
+                    if correct
+                    else {
+                        "label": "closures capture by value",
+                        "description": "Believes the value is copied at definition time.",
+                        "evidence": "said it copies",
+                    },
+                }
+            )
+
+        return STUB_LESSON
+
+    router.stub.set_default(respond)

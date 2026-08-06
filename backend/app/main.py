@@ -1,14 +1,18 @@
 """FastAPI application.
 
-The lifespan owns two long-lived resources:
+The lifespan owns three long-lived resources:
 
 * the checkpointer's connection pool, opened once and shared -- opening one per
   request would exhaust Postgres and re-run the checkpointer's setup every time
+* the MCP client session (ADR-014), shared across requests; per-request would be
+  a connection storm against a server whose job is to fetch web pages
 * the LLM router's provider clients, closed on shutdown so the HTTP connection
   pools drain cleanly
 
-Stage 2 adds the MCP client session here too (ADR-014): created in the
-lifespan, shared across requests, never per-request.
+Startup ordering encodes ADR-011. The checkpointer is required -- without it
+nothing is resumable and the process should not pretend to be up. The MCP client
+is not: it starts, and if the curriculum-content server is down the app comes up
+anyway and curricula are generated ungrounded and marked degraded.
 """
 
 from __future__ import annotations
@@ -30,7 +34,9 @@ from app.core.runtime import configure_event_loop_policy
 from app.db.session import dispose_engine
 from app.graph.checkpointer import close_checkpointer, open_checkpointer
 from app.llm import tracing
+from app.llm.embeddings import close_embedder
 from app.llm.router import get_router
+from app.mcp import close_mcp_client, open_mcp_client
 
 # Applied at import time so it takes effect before uvicorn builds its loop when
 # the app is started via `python -m app`. psycopg's async mode cannot run on
@@ -52,11 +58,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
 
     await open_checkpointer()
+    mcp = await open_mcp_client()
+    logger.info("started", mcp_available=mcp.available, mcp_url=mcp.url)
     try:
         yield
     finally:
         logger.info("shutting down")
         tracing.flush()
+        await close_mcp_client()
+        await close_embedder()
         await get_router().aclose()
         await close_checkpointer()
         await dispose_engine()
@@ -92,7 +102,20 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["meta"])
     async def health() -> dict[str, Any]:
-        return {"status": "ok", "env": settings.app_env}
+        """Liveness, plus whether grounding is currently possible.
+
+        ``mcp_available: false`` is not unhealthy -- it is the degraded path
+        (ADR-011) and it means new curricula will be generated ungrounded. It
+        is reported because a silently ungrounded curriculum is the failure
+        this project most wants to avoid.
+        """
+        from app.mcp import get_mcp_client
+
+        return {
+            "status": "ok",
+            "env": settings.app_env,
+            "mcp_available": get_mcp_client().available,
+        }
 
     app.include_router(sessions_routes.router)
     app.include_router(ws_routes.router)

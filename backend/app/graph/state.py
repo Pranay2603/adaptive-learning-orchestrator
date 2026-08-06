@@ -44,6 +44,24 @@ class TutorState(TypedDict, total=False):
     curriculum_id: uuid.UUID | None
     curriculum_status: CurriculumStatus
 
+    # -- diagnostic (ARCHITECTURE.md section 2.2) ---------------------------
+    #: True once a baseline exists, so a resumed or returning session goes
+    #: straight to planning instead of re-probing someone it already measured.
+    diagnostic_complete: bool
+    #: slug -> estimate, from probes and from DAG-position inference. Written
+    #: through to the mastery table when probing finishes; this is the working
+    #: copy (ADR-012).
+    diagnostic_estimates: dict[str, float]
+    diagnostic_probed: list[str]
+    #: The last probe's outcome, which is what makes selection adaptive:
+    #: forward through the graph on success, back on failure.
+    diagnostic_last_slug: str | None
+    diagnostic_last_correct: bool | None
+    probe_count: int
+    pending_probe: AssessmentItemSpec | None
+    probe_concept_id: uuid.UUID | None
+    probe_concept_slug: str | None
+
     # -- position -----------------------------------------------------------
     plan: list[PlanItem]
     #: Index into ``plan``. Advancing this rather than popping keeps the whole
@@ -83,10 +101,11 @@ def initial_state(
     session_id: uuid.UUID,
     enrollment_id: uuid.UUID,
     topic: str,
-    curriculum_id: uuid.UUID,
+    curriculum_id: uuid.UUID | None,
     curriculum_status: CurriculumStatus,
     difficulty_level: int = 3,
     mastery: dict[str, float] | None = None,
+    diagnostic_complete: bool = False,
 ) -> TutorState:
     """Build the state a fresh thread starts from.
 
@@ -101,6 +120,15 @@ def initial_state(
         topic=topic,
         curriculum_id=curriculum_id,
         curriculum_status=curriculum_status,
+        diagnostic_complete=diagnostic_complete,
+        diagnostic_estimates=dict(mastery or {}),
+        diagnostic_probed=[],
+        diagnostic_last_slug=None,
+        diagnostic_last_correct=None,
+        probe_count=0,
+        pending_probe=None,
+        probe_concept_id=None,
+        probe_concept_slug=None,
         plan=[],
         plan_cursor=0,
         current_concept_id=None,

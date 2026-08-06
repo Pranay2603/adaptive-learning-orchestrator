@@ -9,8 +9,10 @@ to address it. Re-explaining the concept generically is the failure mode --
 if remediation looks the same as teaching, the adaptation signal is doing
 nothing.
 
-Stage 2 adds retrieval: the prompt grows a block of ``concept_sources`` chunks
-fetched by pgvector similarity. The seam for that is ``_context_block``.
+The lesson is grounded in retrieved documentation: ``ConceptContext.sources``
+carries ``concept_sources`` chunks selected by pgvector similarity, and
+``_context_block`` turns them into the part of the prompt the model is told to
+prefer over its own recollection (ADR-004).
 """
 
 from __future__ import annotations
@@ -185,10 +187,29 @@ class Tutor:
         return [system(_SYSTEM.format(word_budget=_WORD_BUDGETS[mode])), user(body)]
 
     def _context_block(self, concept: ConceptContext) -> str:
-        """Retrieved source material.
+        """Retrieved source material, as a prompt block.
 
-        Empty in Stage 1: ``concept_sources`` is not populated until the
-        Architect retrieves and embeds real documentation (ADR-004). This
-        method is the single place that changes when it is.
+        The chunks come from ``concept_sources`` by pgvector similarity, put
+        there by the Architect from real documentation (ADR-004). Grounding the
+        lesson in them is the difference between teaching the topic and
+        reciting what the model remembers about the topic.
+
+        Empty is a normal outcome -- an ungrounded curriculum, or an embedding
+        outage -- and produces a plain lesson rather than a failure. The
+        instruction to prefer the sources is only added when there are some,
+        because telling a model to follow material it cannot see makes it
+        invent material.
         """
-        return ""
+        if not concept.sources:
+            return ""
+
+        blocks = "\n\n".join(
+            f"[{index}] {chunk.citation}\n{chunk.content}"
+            for index, chunk in enumerate(concept.sources, start=1)
+        )
+        return (
+            "\n\nUse this source material from the official documentation. Prefer its "
+            "terminology and its examples over your own recollection, and do not "
+            "contradict it. Do not mention that you were given sources.\n\n"
+            f"{blocks}"
+        )

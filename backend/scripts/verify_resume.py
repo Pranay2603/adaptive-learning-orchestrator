@@ -44,6 +44,7 @@ PORT = int(os.environ.get("API_PORT", "8000"))
 BASE = f"http://{HOST}:{PORT}"
 WS_BASE = f"ws://{HOST}:{PORT}"
 LEARNER = "resume-demo@example.com"
+TOPIC = "Python functions"
 
 GREEN, RED, DIM, BOLD, RESET = "\033[32m", "\033[31m", "\033[2m", "\033[1m", "\033[0m"
 
@@ -62,11 +63,17 @@ def step(text: str) -> None:
 
 
 def start_backend() -> subprocess.Popen[bytes]:
+    # Diagnostic probing is switched off for this run. It is not what is being
+    # verified here, and its probes would put several extra interrupts between
+    # the start of the session and the lesson this script kills the process in
+    # the middle of. `scripts/verify_curriculum.py` covers the M2 path.
+    environment = {**os.environ, "DIAGNOSTIC_ENABLED": "false"}
     process = subprocess.Popen(
         [sys.executable, "-m", "scripts.demo_server"],
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=environment,
     )
     deadline = time.time() + 60
     while time.time() < deadline:
@@ -105,7 +112,7 @@ async def run() -> None:
     # A fresh thread every run, so the demonstration is repeatable.
     response = httpx.post(
         f"{BASE}/api/sessions",
-        json={"learner_email": LEARNER, "resume": False},
+        json={"learner_email": LEARNER, "topic": TOPIC, "resume": False},
         timeout=30,
     )
     response.raise_for_status()
@@ -126,8 +133,14 @@ async def run() -> None:
 
         tokens = [f for f in frames if f["type"] == "token"]
         concept = next(f for f in frames if f["type"] == "concept_started")
+        curriculum = next((f for f in frames if f["type"] == "curriculum"), None)
         question = frames[-1]
 
+        check(
+            "curriculum built or reused for the topic",
+            curriculum is not None and curriculum["concept_count"] > 0,
+            f"{curriculum['concept_count']} concepts" if curriculum else "no curriculum event",
+        )
         check("lesson streamed token by token", len(tokens) > 5, f"{len(tokens)} chunks")
         check("taught the entry concept first", concept["concept_slug"] == "function-basics")
         check("graph suspended at a question", question["type"] == "interrupt")

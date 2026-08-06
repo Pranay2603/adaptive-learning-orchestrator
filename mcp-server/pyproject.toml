@@ -1,0 +1,90 @@
+[project]
+name = "curriculum-content-mcp"
+version = "0.1.0"
+description = "MCP server exposing curated, allowlisted documentation retrieval for curriculum generation"
+requires-python = ">=3.12,<3.13"
+
+dependencies = [
+    # The official MCP SDK, v2 line. Its streamable-HTTP transport is what makes
+    # this server independently runnable and attachable to any MCP client
+    # (ADR-014) rather than bound to one backend process over stdio.
+    # v2 renamed FastMCP to MCPServer and moved transport settings from the
+    # constructor to run(), so the lower bound is not cosmetic.
+    "mcp>=2.0,<3",
+    "httpx>=0.28",
+    # Real documentation pages are not well-formed. A tolerant parser is worth
+    # one dependency; a regex stripper is not.
+    "beautifulsoup4>=4.12",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.8",
+    "mypy>=1.14",
+]
+
+[tool.uv]
+# A runnable service, not a distributable library.
+package = false
+
+# ---------------------------------------------------------------------------
+# Lint / format -- same rules as backend/pyproject.toml, deliberately. Two
+# projects in one repo should not have two house styles.
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "ASYNC", "S", "T20", "RUF"]
+ignore = [
+    "S101",
+    # See backend/pyproject.toml: the timeout is forwarded to httpx, which
+    # applies it per phase. Wrapping in asyncio.timeout would cancel mid-read.
+    "ASYNC109",
+    "BLE001",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# S104 flags the string "0.0.0.0" as binding to all interfaces. In the SSRF
+# tests it is a value being asserted *unreachable*, which is the opposite.
+"tests/**" = ["S105", "S106", "S104"]
+
+# ---------------------------------------------------------------------------
+# Typing
+# ---------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_return_any = true
+strict_equality = true
+
+[[tool.mypy.overrides]]
+module = ["mcp.*", "bs4.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = false
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# See backend/pyproject.toml: makes the project root importable, so `import src`
+# works without installing this project into its own virtualenv.
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q --strict-markers"

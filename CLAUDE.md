@@ -33,7 +33,7 @@ handling, auth, and observability are in scope from the start, not bolted on at 
 | Backend | FastAPI (Python) | Type hints throughout, Pydantic v2 schemas |
 | Database | PostgreSQL + pgvector | Durable learner state, source embeddings, misconception clustering |
 | Migrations | Alembic | Every schema change gets a migration; no manual DDL |
-| Tool integration | MCP (self-authored server) | `curriculum-content` server over HTTP, consumed via `langchain-mcp-adapters` |
+| Tool integration | MCP (self-authored server) | `curriculum-content` server over HTTP, consumed via the official `mcp` SDK (ADR-028) |
 | Frontend | Next.js + TypeScript (strict) | App Router; learner dashboard and tutoring surface |
 | Real-time | WebSockets | Live tutoring channel; bidirectional by design |
 | Observability | Langfuse (self-hosted) | Runs as a container in the local compose stack |
@@ -68,10 +68,12 @@ backend/
     llm/           provider abstraction + per-node routing + structured-output helpers
     mcp/           MCP client wiring and lifespan management
     schemas/       Pydantic request/response and agent I/O contracts
-    services/      business logic: mastery, FSRS scheduling, misconception ledger
+    services/      business logic: mastery, the DAG validator, retrieval, FSRS (M3)
   alembic/         migrations
+  scripts/         operator CLIs: verify_resume, verify_curriculum, measure_dag_quality
   tests/           mirrors app/ layout
-mcp-server/        the curriculum-content MCP server (standalone, runs on its own)
+mcp-server/        the curriculum-content MCP server — its own uv project and lockfile,
+                   imports nothing from backend/, runs as its own process
 frontend/          Next.js app
 infra/             docker-compose, Dockerfiles, init SQL
 docs/adr/          long-form ADRs (short ones live in DECISIONS.md)
@@ -108,34 +110,56 @@ docs/adr/          long-form ADRs (short ones live in DECISIONS.md)
 
 ## Running locally
 
-Working as of M1. Lines marked *(M2+)* are not built yet.
+Working as of M2. Lines marked *(M5b+)* are not built yet.
 
 ```bash
 cp .env.example .env          # works as-is locally; add GROQ_API_KEY for real models
 
 docker compose -f infra/docker-compose.yml up -d    # postgres+pgvector, langfuse :3001
-cd backend
+
+cd mcp-server && uv sync && uv run python -m src.server   # :8090, its own project
+
+cd ../backend
 uv sync                                              # creates .venv, installs from uv.lock
 uv run alembic upgrade head
 uv run python -m app --reload                        # http://localhost:8000
 
-cd ../mcp-server && python -m src.server             # :8090   (M2+)
 cd ../frontend && npm run dev                        # :3000   (M5b+)
 ```
 
-**Quality gate** — all three must pass before a commit:
+**`mcp-server/` is a separate uv project** with its own `pyproject.toml`, lockfile and venv,
+and it imports nothing from `backend/`. Run `uv sync` in both.
+
+**Quality gate** — both projects, all three checks, before a commit:
 
 ```bash
 cd backend
 uv run pytest                  # needs Postgres up; creates and migrates alo_test
 uv run ruff check . && uv run ruff format --check .
 uv run mypy app
+
+cd ../mcp-server
+uv run pytest                  # no database needed
+uv run ruff check . && uv run ruff format --check .
+uv run mypy src
 ```
 
-**Prove the checkpointer still works** (the M1 exit criterion, re-runnable any time):
+**Prove it works** — both exit criteria, re-runnable any time:
 
 ```bash
-cd backend && uv run python -m scripts.verify_resume
+cd backend
+uv run python -m scripts.verify_resume       # M1: kill mid-lesson, resume the same question
+uv run python -m scripts.verify_curriculum "Rust ownership"   # M2: topic -> cited DAG -> taught
+```
+
+`verify_curriculum` asserts grounding only when the MCP server is actually up; with it down it
+asserts the degraded path instead. Both run offline on the `stub` provider when no API key is
+set — every mechanism is real, only the model's judgement is scripted.
+
+**The ADR-008 decision gate** (needs a real provider key):
+
+```bash
+cd backend && uv run python -m scripts.measure_dag_quality --json ../docs/m2-dag-gate.json
 ```
 
 ### Things that will bite you
@@ -147,9 +171,21 @@ cd backend && uv run python -m scripts.verify_resume
   entry point that opens a database connection must call `configure_event_loop_policy()` first.
 - **Python is pinned to 3.12** (ADR-021), provisioned by uv. The system 3.14 is not used. 3.14
   was tested and does work, but Langfuse 2.x is not clean on it.
-- **`uv.lock` is committed.** Use `uv sync`, not `uv pip install`.
+- **`uv.lock` is committed.** Use `uv sync`, not `uv pip install`. There are two of them.
 - Run the backend commands from `backend/`. Alembic reads `DATABASE_URL` through
   `app.core.config`, so `alembic.ini` holds no credentials.
+- **`pythonpath = ["."]` in both `pyproject.toml`s is load-bearing.** Neither project is
+  installed into its venv (`package = false`), and pytest only puts the *test file's* directory
+  on `sys.path` — so without it `import app` fails in a clean checkout even though it works
+  under `python -c`.
+- **Anything holding an `mcp.Client` open must enter and exit it in the same task.** It wraps
+  anyio cancel scopes. `app/mcp/client.py` gives the session a dedicated owner task for exactly
+  this reason; a pytest async-generator fixture does *not* guarantee it and will raise
+  "attempted to exit cancel scope in a different task".
+- **`EMBEDDING_DIM` must match the `concept_sources` vector column (768).** Config refuses to
+  start on a mismatch, because otherwise it surfaces as every INSERT failing.
+- Restart `mcp-server` after editing it — nothing reloads it, and a stale process silently
+  serves the old code while the backend looks broken.
 
 **Toolchain verified on this machine:** git 2.51, Python 3.12.12 (via uv) / 3.14 system,
 Node 24.15, npm 11.12, Docker 29.5, uv 0.9.7.
@@ -162,6 +198,8 @@ Node 24.15, npm 11.12, Docker 29.5, uv 0.9.7.
    generated per topic and cached.
 2. **Grounded generation.** The Architect fetches real sources via MCP *before* generating
    the DAG. Ungrounded generation is a degraded fallback, and must be marked as such in state.
+   Embeddings currently default to a *lexical* hashing provider (ADR-029) — real enough for
+   chunk retrieval, **not** enough for M3's misconception dedup.
 3. **The concept DAG is immutable after generation.** Path re-sequencing was explicitly
    descoped. The Planner selects from a fixed graph; it does not restructure it.
 4. **Three adaptation signals only:** misconception diagnosis, FSRS spaced repetition, and
